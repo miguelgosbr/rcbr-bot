@@ -55,6 +55,8 @@ const LEAVE_COLOR = 0x15803d;
 const REGISTER_COLOR = 0x22c55e;
 
 const REGISTER_CHANNEL_ID = "1580716660216561744";
+const UNKNOWN_ROLE_ID = "1580724932260798567";
+const CITIZEN_ROLE_ID = "1580715504606117889";
 
 interface RoleOption {
   emoji: string;
@@ -148,11 +150,11 @@ const REGISTER_MESSAGES: RegisterMessageConfig[] = [
     title: "🔓 Liberação de Acesso ao Servidor",
     description:
       "Clique na reação abaixo para liberar o seu acesso ao servidor:\n\n" +
-      `✅ • <@&1580715504606117889>`,
+      `✅ • <@&${CITIZEN_ROLE_ID}>`,
     exclusive: false,
     thumbnailUrl: undefined,
     bannerUrl: undefined,
-    options: [{ emoji: "✅", roleId: "1580715504606117889" }],
+    options: [{ emoji: "✅", roleId: CITIZEN_ROLE_ID }],
   },
 ];
 
@@ -320,6 +322,12 @@ client.on(Events.MessageReactionAdd, async (reaction, user) => {
         console.error(`Erro ao adicionar cargo ${selectedOption.roleId}:`, err)
       );
     }
+
+    if (config.key === "access" && member.roles.cache.has(UNKNOWN_ROLE_ID)) {
+      await member.roles.remove(UNKNOWN_ROLE_ID).catch((err) =>
+        console.error(`Erro ao remover cargo Desconhecido (${UNKNOWN_ROLE_ID}):`, err)
+      );
+    }
   } catch (error) {
     console.error("Erro no evento MessageReactionAdd:", error);
   }
@@ -350,6 +358,12 @@ client.on(Events.MessageReactionRemove, async (reaction, user) => {
 
 client.on(Events.GuildMemberAdd, async (member: GuildMember) => {
   try {
+    if (!member.user.bot && !member.roles.cache.has(UNKNOWN_ROLE_ID)) {
+      await member.roles.add(UNKNOWN_ROLE_ID).catch((err) =>
+        console.error(`Erro ao adicionar auto cargo Desconhecido (${UNKNOWN_ROLE_ID}):`, err)
+      );
+    }
+
     const channel = await member.guild.channels.fetch(WELCOME_CHANNEL_ID);
     if (!channel || !channel.isTextBased()) return;
 
@@ -374,7 +388,7 @@ client.on(Events.GuildMemberAdd, async (member: GuildMember) => {
       embeds: [embed],
     });
   } catch (error) {
-    console.error("Erro ao enviar mensagem de boas-vindas:", error);
+    console.error("Erro ao processar entrada de membro:", error);
   }
 });
 
