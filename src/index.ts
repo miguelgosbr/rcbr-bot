@@ -8,15 +8,26 @@ import {
   TextChannel,
 } from "discord.js";
 import "dotenv/config";
+import http from "node:http";
 
-const { DISCORD_TOKEN, WELCOME_CHANNEL_ID, LEAVE_CHANNEL_ID } = process.env;
+const { DISCORD_TOKEN, WELCOME_CHANNEL_ID, LEAVE_CHANNEL_ID, PORT } = process.env;
 
 if (!DISCORD_TOKEN || !WELCOME_CHANNEL_ID || !LEAVE_CHANNEL_ID) {
   console.error(
-    "Erro: configure DISCORD_TOKEN, WELCOME_CHANNEL_ID e LEAVE_CHANNEL_ID no arquivo .env."
+    "Erro: configure DISCORD_TOKEN, WELCOME_CHANNEL_ID e LEAVE_CHANNEL_ID nas variáveis de ambiente."
   );
   process.exit(1);
 }
+
+const port = Number(PORT) || 3000;
+http
+  .createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("RCBR Bot online");
+  })
+  .listen(port, () => {
+    console.log(`Health-check HTTP escutando na porta ${port}`);
+  });
 
 const client = new Client({
   intents: [
@@ -25,8 +36,8 @@ const client = new Client({
   ],
 });
 
-const WELCOME_COLOR = 0x22c55e; // Verde vibrante
-const LEAVE_COLOR = 0x15803d;   // Verde escuro
+const WELCOME_COLOR = 0x22c55e;
+const LEAVE_COLOR = 0x15803d;
 
 function formatCreatedAt(timestamp: number): string {
   const seconds = Math.floor(timestamp / 1000);
