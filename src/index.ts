@@ -543,4 +543,9 @@ client.on(
 
       await (channel as TextChannel).send({ embeds: [embed] });
     } catch (error) {
-      console.error("Erro
+      console.error("Erro ao enviar mensagem de saída:", error);
+    }
+  }
+);
+
+client.login(DISCORD_TOKEN);
