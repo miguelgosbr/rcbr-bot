@@ -17,7 +17,13 @@ import {
 import "dotenv/config";
 import http from "node:http";
 
-const { DISCORD_TOKEN, WELCOME_CHANNEL_ID, LEAVE_CHANNEL_ID, PORT } = process.env;
+const {
+  DISCORD_TOKEN,
+  WELCOME_CHANNEL_ID,
+  LEAVE_CHANNEL_ID,
+  RULES_CHANNEL_ID,
+  PORT,
+} = process.env;
 
 if (!DISCORD_TOKEN || !WELCOME_CHANNEL_ID || !LEAVE_CHANNEL_ID) {
   console.error(
@@ -53,6 +59,7 @@ const client = new Client({
 const WELCOME_COLOR = 0x22c55e;
 const LEAVE_COLOR = 0x15803d;
 const REGISTER_COLOR = 0x22c55e;
+const RULES_COLOR = 0x22c55e;
 
 const REGISTER_CHANNEL_ID = "1580716660216561744";
 const UNKNOWN_ROLE_ID = "1580724932260798567";
@@ -62,6 +69,23 @@ const WELCOME_BANNER_URL =
   "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/BoasVindas.jpeg";
 const LEAVE_BANNER_URL =
   "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/ByeBye.jpeg";
+const RULES_BANNER_URL =
+  "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/Regras.jpeg";
+const DIVIDER_BAR_URL =
+  "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/BarraVerde.jpeg";
+
+// Substitua os textos abaixo pelos textos finais das duas seções de regras quando quiser.
+const RULES_BLOCK_1_TITLE = "REGRAS GERAIS DO SERVIDOR";
+const RULES_BLOCK_1_DESCRIPTION =
+  "001. Todos os jogadores devem agir com respeito dentro e fora do RP.\n\n" +
+  "002. Qualquer forma de racismo, preconceito, xenofobia, homofobia ou discriminação será punida severamente.\n\n" +
+  "003. Discussões pessoais devem permanecer fora do servidor.";
+
+const RULES_BLOCK_2_TITLE = "REGRAS PARA CIDADÃOS";
+const RULES_BLOCK_2_DESCRIPTION =
+  "001. Todo civil deve manter coerência com sua história e personagem.\n\n" +
+  "002. É proibida a quebra de imersão ou ações sem sentido dentro da cidade.\n\n" +
+  "003. Respeite as diretrizes e o andamento das cenas de RP.";
 
 interface RoleOption {
   emoji: string;
@@ -188,6 +212,84 @@ function buildRegisterEmbed(config: RegisterMessageConfig, guildName: string): E
   return embed;
 }
 
+function buildRulesEmbeds(): EmbedBuilder[] {
+  const bannerEmbed = new EmbedBuilder()
+    .setColor(RULES_COLOR)
+    .setImage(RULES_BANNER_URL);
+
+  const dividerEmbed1 = new EmbedBuilder()
+    .setColor(RULES_COLOR)
+    .setImage(DIVIDER_BAR_URL);
+
+  const block1Embed = new EmbedBuilder()
+    .setColor(RULES_COLOR)
+    .setTitle(RULES_BLOCK_1_TITLE)
+    .setDescription(RULES_BLOCK_1_DESCRIPTION);
+
+  const dividerEmbed2 = new EmbedBuilder()
+    .setColor(RULES_COLOR)
+    .setImage(DIVIDER_BAR_URL);
+
+  const block2Embed = new EmbedBuilder()
+    .setColor(RULES_COLOR)
+    .setTitle(RULES_BLOCK_2_TITLE)
+    .setDescription(RULES_BLOCK_2_DESCRIPTION);
+
+  return [bannerEmbed, dividerEmbed1, block1Embed, dividerEmbed2, block2Embed];
+}
+
+async function ensureRulesMessages(clientInstance: Client): Promise<void> {
+  if (!RULES_CHANNEL_ID) {
+    console.log("RULES_CHANNEL_ID não configurado; pulando envio automático de regras.");
+    return;
+  }
+
+  try {
+    const channel = await clientInstance.channels.fetch(RULES_CHANNEL_ID);
+    if (!channel || !channel.isTextBased()) {
+      console.error("Canal de regras inválido ou não encontrado:", RULES_CHANNEL_ID);
+      return;
+    }
+
+    const textChannel = channel as TextChannel;
+    const expectedEmbeds = buildRulesEmbeds();
+    const fetchedMessages = await textChannel.messages.fetch({ limit: 50 });
+    const botMessages = Array.from(fetchedMessages.values())
+      .filter((msg) => msg.author.id === clientInstance.user?.id)
+      .reverse();
+
+    const hasExactSequence =
+      botMessages.length === expectedEmbeds.length &&
+      expectedEmbeds.every((expectedEmbed, index) => {
+        const currentEmbed = botMessages[index]?.embeds[0];
+        return (
+          currentEmbed?.title === expectedEmbed.data.title &&
+          currentEmbed?.description === expectedEmbed.data.description &&
+          currentEmbed?.image?.url === expectedEmbed.data.image?.url
+        );
+      });
+
+    if (hasExactSequence) {
+      console.log("Mensagens do canal de regras já estão atualizadas.");
+      return;
+    }
+
+    if (botMessages.length > 0) {
+      for (const msg of botMessages) {
+        await msg.delete().catch(() => null);
+      }
+    }
+
+    for (const embed of expectedEmbeds) {
+      await textChannel.send({ embeds: [embed] });
+    }
+
+    console.log("Sequência de 5 mensagens de regras enviada com sucesso.");
+  } catch (error) {
+    console.error("Erro ao configurar mensagens de regras:", error);
+  }
+}
+
 async function ensureRegisterMessages(clientInstance: Client): Promise<void> {
   try {
     const channel = await clientInstance.channels.fetch(REGISTER_CHANNEL_ID);
@@ -284,6 +386,7 @@ async function resolveFullReaction(
 client.once(Events.ClientReady, async (readyClient) => {
   console.log(`RCBR Bot online como ${readyClient.user.tag}`);
   await ensureRegisterMessages(readyClient);
+  await ensureRulesMessages(readyClient);
 });
 
 client.on(Events.MessageReactionAdd, async (reaction, user) => {
