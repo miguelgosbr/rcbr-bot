@@ -278,9 +278,9 @@ async function ensureRulesMessages(clientInstance: Client): Promise<void> {
       expectedEmbeds.every((expectedEmbed, index) => {
         const currentEmbed = botMessages[index]?.embeds[0];
         return (
-          currentEmbed?.title === expectedEmbed.data.title &&
-          currentEmbed?.description === expectedEmbed.data.description &&
-          currentEmbed?.image?.url === expectedEmbed.data.image?.url
+          (currentEmbed?.title ?? undefined) === expectedEmbed.data.title &&
+          (currentEmbed?.description ?? undefined) === expectedEmbed.data.description &&
+          (currentEmbed?.image?.url ?? undefined) === expectedEmbed.data.image?.url
         );
       });
 
