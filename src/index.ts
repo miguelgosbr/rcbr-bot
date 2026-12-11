@@ -381,7 +381,7 @@ client.on(Events.GuildMemberAdd, async (member: GuildMember) => {
         name: member.user.username,
         iconURL: member.user.displayAvatarURL(),
       })
-      .setTitle("🌙! Bem-vindo(a)")
+      .setTitle("🇧🇷 Bem-vindo(a)")
       .setThumbnail(avatarUrl)
       .setDescription(
         `✨ Estamos felizes por ter você aqui. Este é um espaço para conhecer novas pessoas, compartilhar experiências, participar de eventos e aproveitar tudo o que nossa comunidade tem a oferecer.\n\n` +
@@ -421,7 +421,7 @@ client.on(
           name: username,
           ...(avatarUrl ? { iconURL: avatarUrl } : {}),
         })
-        .setTitle("👋! Até logo")
+        .setTitle("👋 Até logo")
         .setDescription(
           `🍃 **${username}** deixou a comunidade. Esperamos te ver novamente em breve pelo **RC Brasil Roleplay**!\n\n` +
             `🪐 **- Informações**\n` +
