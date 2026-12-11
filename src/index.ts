@@ -219,6 +219,24 @@ interface MusicMetadata {
   requestedBy: User;
 }
 
+function normalizeQuery(rawQuery: string): {
+  query: string;
+  isUrl: boolean;
+} {
+  const trimmed = rawQuery.trim();
+  const isSpotifyUrl =
+    trimmed.includes("open.spotify.com/") || trimmed.startsWith("spotify:");
+
+  if (isSpotifyUrl) {
+    // Remove segmentos de idioma como /intl-pt/ ou /intl-es/
+    const cleaned = trimmed.replace(/open\.spotify\.com\/intl-[a-z]{2}\//i, "open.spotify.com/");
+    return { query: cleaned, isUrl: true };
+  }
+
+  const isAnyUrl = /^https?:\/\//i.test(trimmed);
+  return { query: trimmed, isUrl: isAnyUrl };
+}
+
 function setupMusicEvents(): void {
   player.events.on("playerStart", (queue, track) => {
     const metadata = queue.metadata as MusicMetadata | undefined;
@@ -470,9 +488,9 @@ async function handleMusicCommand(message: Message): Promise<void> {
   if (command === "music" || command === "ajuda") {
     const embed = new EmbedBuilder()
       .setColor(MUSIC_COLOR)
-      .setTitle("🎧 Comandos de Música (Spotify)")
+      .setTitle("🎧 Comandos de Música")
       .setDescription(
-        "`!play <link ou nome no Spotify>` — Toca uma música, álbum ou playlist\n" +
+        "`!play <link do Spotify ou nome da música>` — Toca uma música, álbum ou playlist\n" +
           "`!skip` — Pula a música atual\n" +
           "`!pause` — Pausa a música\n" +
           "`!resume` — Continua a música pausada\n" +
@@ -487,9 +505,11 @@ async function handleMusicCommand(message: Message): Promise<void> {
   const botVoiceChannel = message.guild.members.me?.voice.channel;
 
   if (command === "play" || command === "p") {
-    const query = args.join(" ").trim();
-    if (!query) {
-      await textChannel.send("❗ Informe o link ou o nome da música do Spotify. Ex.: `!play https://open.spotify.com/track/...`");
+    const rawQuery = args.join(" ").trim();
+    if (!rawQuery) {
+      await textChannel.send(
+        "❗ Informe o link do Spotify ou o nome da música. Ex.: `!play https://open.spotify.com/track/...` ou `!play Worth It Lecrae`"
+      );
       return;
     }
 
@@ -503,19 +523,25 @@ async function handleMusicCommand(message: Message): Promise<void> {
       return;
     }
 
-    const isSpotifyUrl =
-      query.includes("open.spotify.com/") || query.startsWith("spotify:");
+    const { query, isUrl } = normalizeQuery(rawQuery);
 
     try {
-      const searchResult = await player.search(query, {
+      let searchResult = await player.search(query, {
         requestedBy: message.author,
-        searchEngine: isSpotifyUrl
-          ? QueryType.AUTO
-          : QueryType.SPOTIFY_SEARCH,
+        searchEngine: isUrl ? QueryType.AUTO : QueryType.SOUNDCLOUD_SEARCH,
       });
 
+      if ((!searchResult || !searchResult.hasTracks()) && !isUrl) {
+        searchResult = await player.search(query, {
+          requestedBy: message.author,
+          searchEngine: QueryType.AUTO,
+        });
+      }
+
       if (!searchResult || !searchResult.hasTracks()) {
-        await textChannel.send("❌ Nenhuma música encontrada no Spotify para essa busca.");
+        await textChannel.send(
+          "❌ Nenhuma música encontrada para essa busca. Tente informar o nome da música com o artista ou um link direto."
+        );
         return;
       }
 
@@ -536,7 +562,7 @@ async function handleMusicCommand(message: Message): Promise<void> {
       if (searchResult.playlist) {
         const embed = new EmbedBuilder()
           .setColor(MUSIC_COLOR)
-          .setTitle("📑 Playlist/Álbum do Spotify adicionado")
+          .setTitle("📑 Playlist/Álbum adicionado")
           .setDescription(
             `**[${searchResult.playlist.title}](${searchResult.playlist.url})**\nTotal de faixas adicionadas: **${searchResult.playlist.tracks.length}**`
           )
@@ -554,7 +580,7 @@ async function handleMusicCommand(message: Message): Promise<void> {
       }
     } catch (error) {
       console.error("Erro no comando !play:", error);
-      await textChannel.send("❌ Ocorreu um erro ao tentar tocar essa faixa do Spotify.");
+      await textChannel.send("❌ Ocorreu um erro ao tentar buscar ou tocar essa música.");
     }
     return;
   }
