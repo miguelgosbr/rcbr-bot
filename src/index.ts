@@ -72,7 +72,7 @@ const LEAVE_BANNER_URL =
 const RULES_BANNER_URL =
   "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/Regras.jpeg";
 const DIVIDER_BAR_URL =
-  "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/BarraVerde.jpeg";
+  "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/BarraVerde.png";
 
 // Substitua os textos abaixo pelos textos finais das duas seções de regras quando quiser.
 const RULES_BLOCK_1_TITLE = "REGRAS GERAIS DO SERVIDOR";
@@ -543,9 +543,4 @@ client.on(
 
       await (channel as TextChannel).send({ embeds: [embed] });
     } catch (error) {
-      console.error("Erro ao enviar mensagem de saída:", error);
-    }
-  }
-);
-
-client.login(DISCORD_TOKEN);
+      console.error("Erro
