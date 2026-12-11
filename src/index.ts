@@ -1,5 +1,3 @@
-import { SoundCloudExtractor, SpotifyExtractor } from "@discord-player/extractor";
-import { Player, QueryType, useQueue } from "discord-player";
 import {
   Client,
   EmbedBuilder,
@@ -13,16 +11,12 @@ import {
   PartialMessageReaction,
   PartialUser,
   Partials,
+  PermissionFlagsBits,
   TextChannel,
   User,
 } from "discord.js";
 import "dotenv/config";
-import ffmpegStatic from "ffmpeg-static";
 import http from "node:http";
-
-if (ffmpegStatic) {
-  process.env.FFMPEG_PATH = ffmpegStatic;
-}
 
 const {
   DISCORD_TOKEN,
@@ -56,7 +50,6 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildMessageReactions,
-    GatewayIntentBits.GuildVoiceStates,
   ],
   partials: [
     Partials.Message,
@@ -66,14 +59,11 @@ const client = new Client({
   ],
 });
 
-const player = new Player(client);
-
 const PREFIX = "!";
 const WELCOME_COLOR = 0x22c55e;
 const LEAVE_COLOR = 0x15803d;
 const REGISTER_COLOR = 0x22c55e;
 const RULES_COLOR = 0x22c55e;
-const MUSIC_COLOR = 0x1db954;
 
 const REGISTER_CHANNEL_ID = "1580716660216561744";
 const UNKNOWN_ROLE_ID = "1580724932260798567";
@@ -213,76 +203,6 @@ const REGISTER_MESSAGES: RegisterMessageConfig[] = [
 ];
 
 const registerMessageMap = new Map<string, RegisterMessageConfig>();
-
-interface MusicMetadata {
-  channel: TextChannel;
-  requestedBy: User;
-}
-
-function normalizeQuery(rawQuery: string): {
-  query: string;
-  isSpotifyUrl: boolean;
-  isAnyUrl: boolean;
-} {
-  const trimmed = rawQuery.trim();
-  const isSpotifyUrl =
-    trimmed.includes("open.spotify.com/") || trimmed.startsWith("spotify:");
-
-  if (isSpotifyUrl) {
-    const cleaned = trimmed.replace(
-      /open\.spotify\.com\/intl-[a-z]{2}\//i,
-      "open.spotify.com/"
-    );
-    return { query: cleaned, isSpotifyUrl: true, isAnyUrl: true };
-  }
-
-  const isAnyUrl = /^https?:\/\//i.test(trimmed);
-  return { query: trimmed, isSpotifyUrl: false, isAnyUrl };
-}
-
-function setupMusicEvents(): void {
-  player.events.on("playerStart", (queue, track) => {
-    const metadata = queue.metadata as MusicMetadata | undefined;
-    if (!metadata?.channel) return;
-
-    const embed = new EmbedBuilder()
-      .setColor(MUSIC_COLOR)
-      .setTitle("🎵 Tocando agora")
-      .setDescription(`**[${track.title}](${track.url})**\nArtista: **${track.author}**`)
-      .addFields(
-        { name: "Duração", value: track.duration || "Desconhecida", inline: true },
-        { name: "Pedido por", value: `<@${metadata.requestedBy.id}>`, inline: true }
-      )
-      .setThumbnail(track.thumbnail || null);
-
-    metadata.channel.send({ embeds: [embed] }).catch(() => null);
-  });
-
-  player.events.on("emptyQueue", (queue) => {
-    const metadata = queue.metadata as MusicMetadata | undefined;
-    if (!metadata?.channel) return;
-
-    const embed = new EmbedBuilder()
-      .setColor(MUSIC_COLOR)
-      .setDescription("✅ A fila de músicas acabou. Saindo do canal de voz.");
-
-    metadata.channel.send({ embeds: [embed] }).catch(() => null);
-  });
-
-  player.events.on("playerError", (queue, error) => {
-    console.error("Erro durante reprodução de áudio:", error);
-    const metadata = queue.metadata as MusicMetadata | undefined;
-    if (!metadata?.channel) return;
-
-    metadata.channel
-      .send("❌ Não consegui reproduzir essa faixa. Pulando para a próxima...")
-      .catch(() => null);
-  });
-
-  player.events.on("error", (_queue, error) => {
-    console.error("Erro na fila do player:", error);
-  });
-}
 
 function formatCreatedAt(timestamp: number): string {
   const seconds = Math.floor(timestamp / 1000);
@@ -478,7 +398,7 @@ async function resolveFullReaction(
   };
 }
 
-async function handleMusicCommand(message: Message): Promise<void> {
+async function handleCommands(message: Message): Promise<void> {
   if (!message.guild || !message.member) return;
   if (!message.content.startsWith(PREFIX)) return;
 
@@ -486,191 +406,55 @@ async function handleMusicCommand(message: Message): Promise<void> {
   const command = args.shift()?.toLowerCase();
   if (!command) return;
 
-  const textChannel = message.channel as TextChannel;
+  if (command === "clear" || command === "limpar") {
+    const textChannel = message.channel as TextChannel;
 
-  if (command === "music" || command === "ajuda") {
-    const embed = new EmbedBuilder()
-      .setColor(MUSIC_COLOR)
-      .setTitle("🎧 Comandos de Música (Spotify)")
-      .setDescription(
-        "`!play <link ou nome no Spotify>` — Toca uma música, álbum ou playlist\n" +
-          "`!skip` — Pula a música atual\n" +
-          "`!pause` — Pausa a música\n" +
-          "`!resume` — Continua a música pausada\n" +
-          "`!queue` — Mostra a fila atual\n" +
-          "`!stop` — Para a música e desconecta o bot"
+    if (!message.member.permissions.has(PermissionFlagsBits.ManageMessages)) {
+      const reply = await textChannel.send(
+        "❗ Você precisa da permissão **Gerenciar Mensagens** para usar este comando."
       );
-    await textChannel.send({ embeds: [embed] });
-    return;
-  }
+      setTimeout(() => reply.delete().catch(() => null), 4000);
+      return;
+    }
 
-  const voiceChannel = message.member.voice.channel;
-  const botVoiceChannel = message.guild.members.me?.voice.channel;
-
-  if (command === "play" || command === "p") {
-    const rawQuery = args.join(" ").trim();
-    if (!rawQuery) {
-      await textChannel.send(
-        "❗ Informe o link ou o nome da música no Spotify. Ex.: `!play https://open.spotify.com/track/...`"
+    const botMember = message.guild.members.me;
+    if (!botMember?.permissionsIn(textChannel).has(PermissionFlagsBits.ManageMessages)) {
+      const reply = await textChannel.send(
+        "❗ Eu não tenho permissão de **Gerenciar Mensagens** neste canal."
       );
+      setTimeout(() => reply.delete().catch(() => null), 4000);
       return;
     }
 
-    if (!voiceChannel) {
-      await textChannel.send("❗ Você precisa estar em um canal de voz para pedir músicas.");
+    const amount = Number(args[0]);
+    if (!Number.isInteger(amount) || amount < 1 || amount > 100) {
+      const reply = await textChannel.send(
+        "❗ Informe uma quantidade válida entre **1** e **100**. Ex.: `!clear 100`"
+      );
+      setTimeout(() => reply.delete().catch(() => null), 4000);
       return;
     }
-
-    if (botVoiceChannel && botVoiceChannel.id !== voiceChannel.id) {
-      await textChannel.send("❗ Já estou tocando música em outro canal de voz.");
-      return;
-    }
-
-    const { query, isSpotifyUrl, isAnyUrl } = normalizeQuery(rawQuery);
 
     try {
-      let searchResult = await player.search(query, {
-        requestedBy: message.author,
-        searchEngine: isSpotifyUrl
-          ? QueryType.AUTO
-          : isAnyUrl
-            ? QueryType.AUTO
-            : QueryType.SPOTIFY_SEARCH,
-      });
+      await message.delete().catch(() => null);
+      const deleted = await textChannel.bulkDelete(amount, true);
 
-      if ((!searchResult || !searchResult.hasTracks()) && !isAnyUrl) {
-        searchResult = await player.search(query, {
-          requestedBy: message.author,
-          searchEngine: QueryType.SOUNDCLOUD_SEARCH,
-        });
-      }
-
-      if (!searchResult || !searchResult.hasTracks()) {
-        await textChannel.send(
-          "❌ Nenhuma música encontrada no Spotify para essa busca."
-        );
-        return;
-      }
-
-      const { track } = await player.play(voiceChannel, searchResult, {
-        nodeOptions: {
-          metadata: {
-            channel: textChannel,
-            requestedBy: message.author,
-          } satisfies MusicMetadata,
-          leaveOnEmpty: true,
-          leaveOnEmptyCooldown: 60_000,
-          leaveOnEnd: true,
-          leaveOnEndCooldown: 60_000,
-          selfDeaf: true,
-        },
-      });
-
-      if (searchResult.playlist) {
-        const embed = new EmbedBuilder()
-          .setColor(MUSIC_COLOR)
-          .setTitle("📑 Playlist/Álbum do Spotify adicionado")
-          .setDescription(
-            `**[${searchResult.playlist.title}](${searchResult.playlist.url})**\nTotal de faixas adicionadas: **${searchResult.playlist.tracks.length}**`
-          )
-          .setThumbnail(searchResult.playlist.thumbnail || null);
-
-        await textChannel.send({ embeds: [embed] });
-      } else {
-        const embed = new EmbedBuilder()
-          .setColor(MUSIC_COLOR)
-          .setTitle("➕ Adicionado à fila")
-          .setDescription(`**[${track.title}](${track.url})** — ${track.author}`)
-          .setThumbnail(track.thumbnail || null);
-
-        await textChannel.send({ embeds: [embed] });
-      }
-    } catch (error) {
-      console.error("Erro no comando !play:", error);
-      await textChannel.send("❌ Ocorreu um erro ao tentar tocar essa faixa do Spotify.");
-    }
-    return;
-  }
-
-  const queue = useQueue(message.guild.id);
-
-  if (command === "skip" || command === "s") {
-    if (!voiceChannel || !queue || !queue.isPlaying()) {
-      await textChannel.send("❗ Não há nenhuma música tocando no momento.");
-      return;
-    }
-
-    queue.node.skip();
-    await textChannel.send("⏭️ Música pulada!");
-    return;
-  }
-
-  if (command === "pause") {
-    if (!voiceChannel || !queue || !queue.isPlaying()) {
-      await textChannel.send("❗ Não há nenhuma música tocando no momento.");
-      return;
-    }
-
-    queue.node.setPaused(true);
-    await textChannel.send("⏸️ Música pausada.");
-    return;
-  }
-
-  if (command === "resume") {
-    if (!voiceChannel || !queue) {
-      await textChannel.send("❗ Não há nenhuma música na fila.");
-      return;
-    }
-
-    queue.node.setPaused(false);
-    await textChannel.send("▶️ Reprodução retomada.");
-    return;
-  }
-
-  if (command === "stop") {
-    if (!voiceChannel || !queue) {
-      await textChannel.send("❗ Não estou tocando nada no momento.");
-      return;
-    }
-
-    queue.delete();
-    await textChannel.send("⏹️ Reprodução encerrada e fila limpa.");
-    return;
-  }
-
-  if (command === "queue" || command === "q") {
-    if (!queue || !queue.currentTrack) {
-      await textChannel.send("📭 A fila de músicas está vazia.");
-      return;
-    }
-
-    const upcoming = queue.tracks
-      .toArray()
-      .slice(0, 10)
-      .map((t, idx) => `**${idx + 1}.** [${t.title}](${t.url}) — ${t.author}`)
-      .join("\n");
-
-    const embed = new EmbedBuilder()
-      .setColor(MUSIC_COLOR)
-      .setTitle("🎶 Fila de Reprodução")
-      .setDescription(
-        `**Tocando agora:**\n[${queue.currentTrack.title}](${queue.currentTrack.url}) — ${queue.currentTrack.author}\n\n` +
-          (upcoming
-            ? `**Próximas na fila:**\n${upcoming}`
-            : "*Nenhuma próxima música na fila.*")
+      const confirmation = await textChannel.send(
+        `🧹 **${deleted.size}** ${deleted.size === 1 ? "mensagem apagada" : "mensagens apagadas"} por <@${message.author.id}>.`
       );
-
-    await textChannel.send({ embeds: [embed] });
+      setTimeout(() => confirmation.delete().catch(() => null), 4000);
+    } catch (error) {
+      console.error("Erro ao executar !clear:", error);
+      const reply = await textChannel.send(
+        "❌ Não foi possível apagar as mensagens (mensagens com mais de 14 dias não podem ser apagadas em massa)."
+      );
+      setTimeout(() => reply.delete().catch(() => null), 5000);
+    }
   }
 }
 
 client.once(Events.ClientReady, async (readyClient) => {
   console.log(`RCBR Bot online como ${readyClient.user.tag}`);
-
-  await player.extractors.register(SpotifyExtractor, {});
-  await player.extractors.register(SoundCloudExtractor, {});
-  setupMusicEvents();
-  console.log("Extractors de música (Spotify + SoundCloud) carregados.");
 
   await ensureRegisterMessages(readyClient);
   await ensureRulesMessages(readyClient);
@@ -678,7 +462,7 @@ client.once(Events.ClientReady, async (readyClient) => {
 
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot) return;
-  await handleMusicCommand(message);
+  await handleCommands(message);
 });
 
 client.on(Events.MessageReactionAdd, async (reaction, user) => {
