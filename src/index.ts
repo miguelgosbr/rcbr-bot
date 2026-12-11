@@ -74,18 +74,29 @@ const RULES_BANNER_URL =
 const DIVIDER_BAR_URL =
   "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/BarraVerde.png";
 
-// Substitua os textos abaixo pelos textos finais das duas seções de regras quando quiser.
 const RULES_BLOCK_1_TITLE = "REGRAS GERAIS DO SERVIDOR";
 const RULES_BLOCK_1_DESCRIPTION =
   "001. Todos os jogadores devem agir com respeito dentro e fora do RP.\n\n" +
   "002. Qualquer forma de racismo, preconceito, xenofobia, homofobia ou discriminação será punida severamente.\n\n" +
-  "003. Discussões pessoais devem permanecer fora do servidor.";
+  "003. Discussões pessoais devem permanecer fora do servidor.\n\n" +
+  "004. É proibido divulgar dados pessoais de outros jogadores.\n\n" +
+  "005. O uso de programas ilegais, cheats, macros abusivas ou modificações proibidas resultará em banimento.\n\n" +
+  "006. Todo jogador deve prezar pela imersão e qualidade do RP.\n\n" +
+  "007. Brigas em OOC não devem interferir no RP.\n\n" +
+  "008. O bom senso sempre prevalecerá acima de qualquer regra.\n\n" +
+  "009. A administração possui autonomia para decidir situações não previstas neste documento\n\n" +
+  "010. O servidor não se responsabiliza por perdas causadas por bugs ou quedas.\n\n" +
+  "011. É extremamente proibido citar servidores de RP antigos ou mencionar acontecimentos de outras cidades em sua ficha. O que acontece em outros servidores não acontece aqui. Cada cidade possui sua própria história, regras e desenvolvimento, portanto, sua ficha deve ser baseada exclusivamente na realidade e nos acontecimentos de Zenith.";
 
 const RULES_BLOCK_2_TITLE = "REGRAS PARA CIDADÃOS";
 const RULES_BLOCK_2_DESCRIPTION =
   "001. Todo civil deve manter coerência com sua história e personagem.\n\n" +
-  "002. É proibida a quebra de imersão ou ações sem sentido dentro da cidade.\n\n" +
-  "003. Respeite as diretrizes e o andamento das cenas de RP.";
+  "002. É proibido tumultuar ações policiais.\n\n" +
+  "003. Civis não podem agir como super-heróis.\n\n" +
+  "004. Provocações sem contexto RP poderão gerar punição.\n\n" +
+  "005. Todo jogador deve respeitar o desenvolvimento das cenas.\n\n" +
+  "006. Roubar ou sequestrar deve possuir contexto e interpretação.\n\n" +
+  "007. É proibido abusar de animações para quebrar RP.";
 
 interface RoleOption {
   emoji: string;
