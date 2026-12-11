@@ -58,6 +58,11 @@ const REGISTER_CHANNEL_ID = "1580716660216561744";
 const UNKNOWN_ROLE_ID = "1580724932260798567";
 const CITIZEN_ROLE_ID = "1580715504606117889";
 
+const WELCOME_BANNER_URL =
+  "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/BoasVindas.jpg";
+const LEAVE_BANNER_URL =
+  "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/ByeBye.jpg";
+
 interface RoleOption {
   emoji: string;
   roleId: string;
@@ -367,20 +372,28 @@ client.on(Events.GuildMemberAdd, async (member: GuildMember) => {
     const channel = await member.guild.channels.fetch(WELCOME_CHANNEL_ID);
     if (!channel || !channel.isTextBased()) return;
 
+    const memberCount = member.guild.memberCount;
+    const avatarUrl = member.user.displayAvatarURL({ size: 256 });
+
     const embed = new EmbedBuilder()
       .setColor(WELCOME_COLOR)
       .setAuthor({
         name: member.user.username,
         iconURL: member.user.displayAvatarURL(),
       })
-      .setTitle("Bem-vindo(a) à comunidade!")
-      .setThumbnail(member.user.displayAvatarURL({ size: 256 }))
+      .setTitle("🌙! Bem-vindo(a)")
+      .setThumbnail(avatarUrl)
       .setDescription(
-        `Ficamos felizes em ter você aqui, <@${member.id}>!\n\n` +
-          `• **Membros no servidor:** ${member.guild.memberCount}\n` +
-          `• **Conta criada:** ${formatCreatedAt(member.user.createdTimestamp)}`
+        `\` ˋ . ♈ \` ✨ \` . ˊ— \` Estamos felizes por ter você aqui. Este é um espaço para conhecer novas pessoas, compartilhar experiências, participar de eventos e aproveitar tudo o que nossa comunidade tem a oferecer. \` 🌀 .’ \`\n\n` +
+          `\` ˋ . ♈ \` ❕ \` . ˊ— \` *Opa, mas antes não se esqueça de passar no canal* <#${REGISTER_CHANNEL_ID}> *para configurar seu personagem e ter acesso aos outros canais.* \` 🌀 .’ \`\n\n` +
+          `\` ˋ . ♈ \` 🎭 \` . ˊ— \` *Explore a cidade: temos economia, polícia, hospital, facções, empregos e muito mais esperando por você no RP.* \` 🌀 .’ \`\n\n` +
+          `🪐 **- Informações**\n` +
+          `\` ˋ . ♈ \` 👥 \` . ˊ— \` *Membros na comunidade:* **${memberCount}**\n` +
+          `\` ˋ . ♈ \` 🎉 \` . ˊ— \` *Sua entrada:* **#${memberCount}**\n` +
+          `\` ˋ . ♈ \` 📅 \` . ˊ— \` *Conta criada:* ${formatCreatedAt(member.user.createdTimestamp)}`
       )
-      .setFooter({ text: `${member.guild.name} • Entrada de membro` })
+      .setImage(WELCOME_BANNER_URL)
+      .setFooter({ text: `${member.guild.name}` })
       .setTimestamp();
 
     await (channel as TextChannel).send({
@@ -408,15 +421,17 @@ client.on(
           name: username,
           ...(avatarUrl ? { iconURL: avatarUrl } : {}),
         })
-        .setTitle("Um membro saiu do servidor")
+        .setTitle("👋! Até logo")
         .setDescription(
-          `**${username}** deixou a comunidade.\n\n` +
-            `• **Membros restantes:** ${member.guild.memberCount}` +
+          `\` ˋ . ♈ \` 🍃 \` . ˊ— \` **${username}** deixou a comunidade. Esperamos te ver novamente em breve pelo **RC Brasil Roleplay**! \` 🌀 .’ \`\n\n` +
+            `🪐 **- Informações**\n` +
+            `\` ˋ . ♈ \` 👥 \` . ˊ— \` *Membros restantes:* **${member.guild.memberCount}**` +
             (member.user?.createdTimestamp
-              ? `\n• **Conta criada:** ${formatCreatedAt(member.user.createdTimestamp)}`
+              ? `\n\` ˋ . ♈ \` 📅 \` . ˊ— \` *Conta criada:* ${formatCreatedAt(member.user.createdTimestamp)}`
               : "")
         )
-        .setFooter({ text: `${member.guild.name} • Saída de membro` })
+        .setImage(LEAVE_BANNER_URL)
+        .setFooter({ text: `${member.guild.name}` })
         .setTimestamp();
 
       if (avatarUrl) {
