@@ -1,5 +1,11 @@
 import {
+  ActionRowBuilder,
+  AttachmentBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ChannelType,
   Client,
+  ComponentType,
   EmbedBuilder,
   Events,
   GatewayIntentBits,
@@ -12,6 +18,7 @@ import {
   PartialUser,
   Partials,
   PermissionFlagsBits,
+  PrivateThreadChannel,
   TextChannel,
   User,
 } from "discord.js";
@@ -64,10 +71,23 @@ const WELCOME_COLOR = 0x22c55e;
 const LEAVE_COLOR = 0x15803d;
 const REGISTER_COLOR = 0x22c55e;
 const RULES_COLOR = 0x22c55e;
+const TICKET_COLOR = 0x22c55e;
 
 const REGISTER_CHANNEL_ID = "1580716660216561744";
 const UNKNOWN_ROLE_ID = "1580724932260798567";
 const CITIZEN_ROLE_ID = "1580715504606117889";
+
+// Configure os IDs abaixo para ativar o painel automático de tickets
+const TICKET_PANEL_CHANNEL_ID = "1582036777391366244";
+const TICKET_STAFF_ROLE_ID = "1582036276259852369";
+const TICKET_LOGS_CHANNEL_ID = "1582036967099473920";
+
+const MAX_OPEN_TICKETS_PER_USER = 3;
+const MAX_WITNESSES_PER_TICKET = 5;
+
+const TICKET_REPORT_BUTTON_ID = "rcbr_ticket_report";
+const TICKET_SUPPORT_BUTTON_ID = "rcbr_ticket_support";
+const CLOSE_TICKET_BUTTON_ID = "rcbr_close_ticket";
 
 const WELCOME_BANNER_URL =
   "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/BoasVindas.jpeg";
@@ -77,6 +97,8 @@ const RULES_BANNER_URL =
   "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/Regras.jpeg";
 const DIVIDER_BAR_URL =
   "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/BarraVerde.png";
+const TICKET_BANNER_URL =
+  "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/Ticket.jpeg";
 
 const RULES_BLOCK_1_TITLE = "REGRAS GERAIS DO SERVIDOR";
 const RULES_BLOCK_1_DESCRIPTION =
@@ -116,6 +138,13 @@ interface RegisterMessageConfig {
   thumbnailUrl?: string;
   bannerUrl?: string;
   options: RoleOption[];
+}
+
+interface TicketSession {
+  ownerId: string;
+  type: "denuncia" | "suporte";
+  witnessIds: string[];
+  createdAt: number;
 }
 
 const REGISTER_MESSAGES: RegisterMessageConfig[] = [
@@ -203,10 +232,141 @@ const REGISTER_MESSAGES: RegisterMessageConfig[] = [
 ];
 
 const registerMessageMap = new Map<string, RegisterMessageConfig>();
+const ticketSessions = new Map<string, TicketSession>();
 
 function formatCreatedAt(timestamp: number): string {
   const seconds = Math.floor(timestamp / 1000);
   return `<t:${seconds}:R>`;
+}
+
+function buildTicketPanelMessage(guild: Guild): {
+  embeds: EmbedBuilder[];
+  components: ActionRowBuilder<ButtonBuilder>[];
+} {
+  const guildIcon = guild.iconURL({ size: 128 });
+
+  const embed = new EmbedBuilder()
+    .setColor(TICKET_COLOR)
+    .setAuthor({
+      name: "RC BRASIL RP · CENTRAL DE TICKETS",
+      ...(guildIcon ? { iconURL: guildIcon } : {}),
+    })
+    .setTitle("🎫 Como podemos ajudar?")
+    .setDescription(
+      "Selecione o tipo de atendimento abaixo. Será criada uma **thread privada** entre você e a staff.\n\n" +
+        "🚨 **Denúncia** - reportar conduta de outro cidadão\n" +
+        "💬 **Suporte** - tirar dúvidas, reportar bug ou pedir ajuda\n\n" +
+        "> Você pode adicionar até **5 testemunhas** ao seu ticket após abrir (`!add @usuario`).\n" +
+        `> Limite: **${MAX_OPEN_TICKETS_PER_USER} tickets** abertos por vez.\n` +
+        "> Todas as conversas são salvas como **transcript** ao fechar."
+    )
+    .setImage(TICKET_BANNER_URL)
+    .setFooter({ text: "RC Brasil RP · Sistema de Tickets" });
+
+  const reportButton = new ButtonBuilder()
+    .setCustomId(TICKET_REPORT_BUTTON_ID)
+    .setLabel("Denunciar Cidadão")
+    .setEmoji("🚨")
+    .setStyle(ButtonStyle.Danger);
+
+  const supportButton = new ButtonBuilder()
+    .setCustomId(TICKET_SUPPORT_BUTTON_ID)
+    .setLabel("Chamar Staff")
+    .setEmoji("💬")
+    .setStyle(ButtonStyle.Primary);
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    reportButton,
+    supportButton
+  );
+
+  return { embeds: [embed], components: [row] };
+}
+
+function messageHasTicketPanelButton(msg: Message): boolean {
+  return msg.components.some((row) => {
+    if (row.type !== ComponentType.ActionRow) return false;
+    const rawRow = row.toJSON() as { components?: Array<{ custom_id?: string; customId?: string }> };
+    return (
+      rawRow.components?.some(
+        (comp) =>
+          comp.custom_id === TICKET_REPORT_BUTTON_ID ||
+          comp.customId === TICKET_REPORT_BUTTON_ID
+      ) ?? false
+    );
+  });
+}
+
+async function ensureTicketPanelMessage(clientInstance: Client): Promise<void> {
+  if (!TICKET_PANEL_CHANNEL_ID) {
+    console.log(
+      "TICKET_PANEL_CHANNEL_ID não configurado; pulando envio automático do painel de tickets."
+    );
+    return;
+  }
+
+  try {
+    const channel = await clientInstance.channels.fetch(TICKET_PANEL_CHANNEL_ID);
+    if (!channel || !channel.isTextBased() || channel.isThread()) {
+      console.error("Canal de painel de tickets inválido:", TICKET_PANEL_CHANNEL_ID);
+      return;
+    }
+
+    const textChannel = channel as TextChannel;
+    const fetchedMessages = await textChannel.messages.fetch({ limit: 20 });
+    const existingPanel = fetchedMessages.find(
+      (msg) =>
+        msg.author.id === clientInstance.user?.id && messageHasTicketPanelButton(msg)
+    );
+
+    const payload = buildTicketPanelMessage(textChannel.guild);
+
+    if (existingPanel) {
+      await existingPanel.edit(payload).catch(() => null);
+      console.log("Painel de tickets atualizado no canal.");
+      return;
+    }
+
+    await textChannel.send(payload);
+    console.log("Painel de tickets enviado com sucesso.");
+  } catch (error) {
+    console.error("Erro ao configurar painel de tickets:", error);
+  }
+}
+
+async function generateTicketTranscript(
+  thread: PrivateThreadChannel,
+  session?: TicketSession
+): Promise<AttachmentBuilder> {
+  const fetched = await thread.messages.fetch({ limit: 100 });
+  const orderedMessages = Array.from(fetched.values()).reverse();
+
+  const headerLines = [
+    "==================================================",
+    `TRANSCRIPT DE ATENDIMENTO - ${thread.guild.name}`,
+    `Thread: ${thread.name} (${thread.id})`,
+    `Tipo: ${session?.type ? session.type.toUpperCase() : "ATENDIMENTO"}`,
+    `Aberto por: ${session?.ownerId ?? "Desconhecido"}`,
+    `Gerado em: ${new Date().toLocaleString("pt-BR")}`,
+    "==================================================",
+    "",
+  ];
+
+  const messageLines = orderedMessages.map((msg) => {
+    const timestamp = msg.createdAt.toLocaleString("pt-BR");
+    const authorTag = `${msg.author.tag} (${msg.author.id})`;
+    const content = msg.content || "[Embed / Anexo]";
+    const attachments =
+      msg.attachments.size > 0
+        ? ` | Anexos: ${msg.attachments.map((a) => a.url).join(", ")}`
+        : "";
+    return `[${timestamp}] ${authorTag}: ${content}${attachments}`;
+  });
+
+  const fullText = [...headerLines, ...messageLines].join("\n");
+  return new AttachmentBuilder(Buffer.from(fullText, "utf-8"), {
+    name: `transcript-${thread.name}.txt`,
+  });
 }
 
 function buildRegisterEmbed(config: RegisterMessageConfig, guildName: string): EmbedBuilder {
@@ -406,7 +566,69 @@ async function handleCommands(message: Message): Promise<void> {
   const command = args.shift()?.toLowerCase();
   if (!command) return;
 
+  if (command === "add" || command === "testemunha") {
+    if (!message.channel.isThread()) return;
+
+    const session = ticketSessions.get(message.channel.id);
+    const isStaff =
+      (TICKET_STAFF_ROLE_ID && message.member.roles.cache.has(TICKET_STAFF_ROLE_ID)) ||
+      message.member.permissions.has(PermissionFlagsBits.ManageThreads);
+
+    if (session && session.ownerId !== message.author.id && !isStaff) {
+      await message.reply("❗ Apenas o autor do ticket ou a staff pode adicionar testemunhas.");
+      return;
+    }
+
+    const mentionedMembers = Array.from(message.mentions.members?.values() ?? []).filter(
+      (m) => !m.user.bot && m.id !== message.author.id
+    );
+
+    if (mentionedMembers.length === 0) {
+      await message.reply("❗ Mencione quem você deseja adicionar. Ex.: `!add @usuario`");
+      return;
+    }
+
+    const currentWitnesses = session?.witnessIds ?? [];
+    const remainingSlots = MAX_WITNESSES_PER_TICKET - currentWitnesses.length;
+
+    if (remainingSlots <= 0) {
+      await message.reply(
+        `❗ Este ticket já atingiu o limite máximo de **${MAX_WITNESSES_PER_TICKET} testemunhas**.`
+      );
+      return;
+    }
+
+    const toAdd = mentionedMembers.slice(0, remainingSlots);
+    const addedMentions: string[] = [];
+
+    for (const target of toAdd) {
+      if (!currentWitnesses.includes(target.id)) {
+        await message.channel.members.add(target.id).catch(() => null);
+        currentWitnesses.push(target.id);
+        addedMentions.push(`<@${target.id}>`);
+      }
+    }
+
+    if (session) {
+      session.witnessIds = currentWitnesses;
+    }
+
+    if (addedMentions.length > 0) {
+      await message.channel.send(
+        `👥 Testemunha(s) adicionada(s) ao ticket: ${addedMentions.join(", ")} (${currentWitnesses.length}/${MAX_WITNESSES_PER_TICKET}).`
+      );
+    } else {
+      await message.reply("ℹ️ Os usuários mencionados já estão neste ticket.");
+    }
+    return;
+  }
+
   if (command === "clear" || command === "limpar") {
+    if (message.channel.isThread()) {
+      await message.reply("❗ O comando `!clear` funciona apenas em canais de texto comuns.");
+      return;
+    }
+
     const textChannel = message.channel as TextChannel;
 
     if (!message.member.permissions.has(PermissionFlagsBits.ManageMessages)) {
@@ -458,6 +680,169 @@ client.once(Events.ClientReady, async (readyClient) => {
 
   await ensureRegisterMessages(readyClient);
   await ensureRulesMessages(readyClient);
+  await ensureTicketPanelMessage(readyClient);
+});
+
+client.on(Events.InteractionCreate, async (interaction) => {
+  if (!interaction.isButton()) return;
+  if (!interaction.guild || !interaction.member) return;
+
+  const isReport = interaction.customId === TICKET_REPORT_BUTTON_ID;
+  const isSupport = interaction.customId === TICKET_SUPPORT_BUTTON_ID;
+
+  if (isReport || isSupport) {
+    try {
+      if (!interaction.channel || interaction.channel.type !== ChannelType.GuildText) {
+        await interaction.reply({
+          content: "❗ Este painel só pode ser usado em um canal de texto.",
+          ephemeral: true,
+        });
+        return;
+      }
+
+      const activeThreads = await interaction.channel.threads.fetchActive();
+      const userOpenThreads = activeThreads.threads.filter((thread) => {
+        const session = ticketSessions.get(thread.id);
+        if (session) {
+          return session.ownerId === interaction.user.id && !thread.archived;
+        }
+        return (
+          !thread.archived &&
+          (thread.name.endsWith(`-${interaction.user.id}`) ||
+            thread.name.includes(
+              interaction.user.username
+                .toLowerCase()
+                .replace(/[^a-z0-9-]/g, "")
+                .slice(0, 15)
+            ))
+        );
+      });
+
+      if (userOpenThreads.size >= MAX_OPEN_TICKETS_PER_USER) {
+        await interaction.reply({
+          content: `❗ Você já atingiu o limite de **${MAX_OPEN_TICKETS_PER_USER} tickets abertos** simultaneamente. Feche um antes de abrir outro.`,
+          ephemeral: true,
+        });
+        return;
+      }
+
+      const sanitizedUsername =
+        interaction.user.username
+          .toLowerCase()
+          .replace(/[^a-z0-9-]/g, "")
+          .slice(0, 18) || interaction.user.id;
+
+      const ticketType = isReport ? "denuncia" : "suporte";
+      const threadName = `${ticketType}-${sanitizedUsername}`;
+
+      const thread = await interaction.channel.threads.create({
+        name: threadName,
+        type: ChannelType.PrivateThread,
+        autoArchiveDuration: 1440,
+        invitable: false,
+        reason: `Ticket (${ticketType}) aberto por ${interaction.user.tag}`,
+      });
+
+      await thread.members.add(interaction.user.id);
+
+      ticketSessions.set(thread.id, {
+        ownerId: interaction.user.id,
+        type: ticketType,
+        witnessIds: [],
+        createdAt: Date.now(),
+      });
+
+      const ticketTitle = isReport
+        ? "🚨 Atendimento de Denúncia"
+        : "💬 Atendimento de Suporte";
+
+      const ticketDescription = isReport
+        ? `Olá <@${interaction.user.id}>! Sua thread privada de **Denúncia** foi aberta.\n\n` +
+          "Informe o **ID/nome do denunciado**, o ocorrido e envie **provas (prints ou vídeos)**.\n" +
+          `Caso precise, use \`!add @usuario\` para adicionar até **${MAX_WITNESSES_PER_TICKET} testemunhas**.`
+        : `Olá <@${interaction.user.id}>! Sua thread privada de **Suporte** foi aberta.\n\n` +
+          "Descreva sua dúvida, bug ou solicitação com detalhes e aguarde um membro da staff.\n" +
+          `Caso precise, use \`!add @usuario\` para adicionar até **${MAX_WITNESSES_PER_TICKET} testemunhas**.`;
+
+      const welcomeTicketEmbed = new EmbedBuilder()
+        .setColor(TICKET_COLOR)
+        .setTitle(ticketTitle)
+        .setDescription(ticketDescription)
+        .setFooter({ text: "Todas as mensagens serão salvas no transcript ao fechar." });
+
+      const closeButton = new ButtonBuilder()
+        .setCustomId(CLOSE_TICKET_BUTTON_ID)
+        .setLabel("Fechar Ticket")
+        .setEmoji("🔒")
+        .setStyle(ButtonStyle.Danger);
+
+      const row = new ActionRowBuilder<ButtonBuilder>().addComponents(closeButton);
+
+      await thread.send({
+        content: `<@${interaction.user.id}>${TICKET_STAFF_ROLE_ID ? ` • <@&${TICKET_STAFF_ROLE_ID}>` : ""}`,
+        embeds: [welcomeTicketEmbed],
+        components: [row],
+      });
+
+      await interaction.reply({
+        content: `✅ Sua thread privada foi criada: <#${thread.id}>`,
+        ephemeral: true,
+      });
+    } catch (error) {
+      console.error("Erro ao abrir ticket em thread privada:", error);
+      await interaction
+        .reply({
+          content:
+            "❌ Não foi possível criar a thread privada. Verifique se o bot tem permissão de **Criar Tópicos Privados** (`CreatePrivateThreads`) e **Gerenciar Tópicos** (`ManageThreads`).",
+          ephemeral: true,
+        })
+        .catch(() => null);
+    }
+    return;
+  }
+
+  if (interaction.customId === CLOSE_TICKET_BUTTON_ID) {
+    try {
+      if (!interaction.channel || !interaction.channel.isThread()) return;
+
+      const thread = interaction.channel as PrivateThreadChannel;
+      const session = ticketSessions.get(thread.id);
+
+      await interaction.reply({
+        content: "📑 Gerando transcript e fechando o ticket em 5 segundos...",
+      });
+
+      const transcriptAttachment = await generateTicketTranscript(thread, session);
+
+      await thread.send({
+        content: `📁 **Transcript salvo** por <@${interaction.user.id}>:`,
+        files: [transcriptAttachment],
+      });
+
+      if (TICKET_LOGS_CHANNEL_ID) {
+        const logChannel = await interaction.guild.channels
+          .fetch(TICKET_LOGS_CHANNEL_ID)
+          .catch(() => null);
+        if (logChannel && logChannel.isTextBased()) {
+          await (logChannel as TextChannel)
+            .send({
+              content: `📁 Transcript do ticket **${thread.name}** fechado por <@${interaction.user.id}>:`,
+              files: [transcriptAttachment],
+            })
+            .catch(() => null);
+        }
+      }
+
+      ticketSessions.delete(thread.id);
+
+      setTimeout(async () => {
+        await thread.setLocked(true).catch(() => null);
+        await thread.setArchived(true).catch(() => null);
+      }, 5000);
+    } catch (error) {
+      console.error("Erro ao fechar ticket:", error);
+    }
+  }
 });
 
 client.on(Events.MessageCreate, async (message) => {
