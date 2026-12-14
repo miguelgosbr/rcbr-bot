@@ -1,5 +1,7 @@
 import {
   ActionRowBuilder,
+  AnyThreadChannel,
+  GuildTextBasedChannel,
   AttachmentBuilder,
   ButtonBuilder,
   ButtonStyle,
@@ -32,6 +34,7 @@ const {
   RULES_CHANNEL_ID,
   PORT,
 } = process.env;
+const env = process.env;
 
 if (!DISCORD_TOKEN || !WELCOME_CHANNEL_ID || !LEAVE_CHANNEL_ID) {
   console.error(
@@ -74,14 +77,14 @@ const REGISTER_COLOR = 0x22c55e;
 const RULES_COLOR = 0x22c55e;
 const TICKET_COLOR = 0x22c55e;
 
-const REGISTER_CHANNEL_ID = "1580716660216561744";
-const UNKNOWN_ROLE_ID = "1580724932260798567";
-const CITIZEN_ROLE_ID = "1580715504606117889";
+// IDs configuráveis via .env (os valores após || são o fallback)
+const REGISTER_CHANNEL_ID = env.REGISTER_CHANNEL_ID || "1580716660216561744";
+const UNKNOWN_ROLE_ID = env.UNKNOWN_ROLE_ID || "1580724932260798567";
+const CITIZEN_ROLE_ID = env.CITIZEN_ROLE_ID || "1580715504606117889";
 
-// Configure os IDs abaixo para ativar o painel automático de tickets
-const TICKET_PANEL_CHANNEL_ID = "1582036777391366244";
-const TICKET_STAFF_ROLE_ID = "1582036276259852369";
-const TICKET_LOGS_CHANNEL_ID = "1582036967099473920";
+const TICKET_PANEL_CHANNEL_ID = env.TICKET_PANEL_CHANNEL_ID || "1582036777391366244";
+const TICKET_STAFF_ROLE_ID = env.TICKET_STAFF_ROLE_ID || "1582036276259852369";
+const TICKET_LOGS_CHANNEL_ID = env.TICKET_LOGS_CHANNEL_ID || "1582036967099473920";
 const CLEAR_LOGS_CHANNEL_ID = TICKET_LOGS_CHANNEL_ID;
 
 const MAX_OPEN_TICKETS_PER_USER = 3;
@@ -97,8 +100,6 @@ const LEAVE_BANNER_URL =
   "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/ByeBye.jpeg";
 const RULES_BANNER_URL =
   "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/Regras.jpeg";
-const DIVIDER_BAR_URL =
-  "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/BarraVerde.png";
 const TICKET_BANNER_URL =
   "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/Ticket.jpeg";
 
@@ -235,6 +236,67 @@ const REGISTER_MESSAGES: RegisterMessageConfig[] = [
 
 const registerMessageMap = new Map<string, RegisterMessageConfig>();
 const ticketSessions = new Map<string, TicketSession>();
+
+// Nome da thread: "<tipo>-<username>-<ownerId>" — permite recuperar o dono após restart
+const TICKET_NAME_REGEX = /^(denuncia|suporte)-.*-(\d{17,20})$/;
+
+function parseTicketName(
+  name: string
+): { type: TicketSession["type"]; ownerId: string } | null {
+  const match = TICKET_NAME_REGEX.exec(name);
+  if (!match) return null;
+  return { type: match[1] as TicketSession["type"], ownerId: match[2] };
+}
+
+async function getTicketSession(
+  thread: AnyThreadChannel
+): Promise<TicketSession | undefined> {
+  const cached = ticketSessions.get(thread.id);
+  if (cached) return cached;
+
+  const parsed = parseTicketName(thread.name);
+  if (!parsed) return undefined;
+
+  const witnessIds: string[] = [];
+  const members = await thread.members.fetch().catch(() => null);
+  for (const id of members?.keys() ?? []) {
+    if (id === parsed.ownerId || id === client.user?.id) continue;
+    const gm =
+      thread.guild.members.cache.get(id) ??
+      (await thread.guild.members.fetch(id).catch(() => null));
+    if (gm?.user.bot) continue;
+    if (TICKET_STAFF_ROLE_ID && gm?.roles.cache.has(TICKET_STAFF_ROLE_ID)) continue;
+    witnessIds.push(id);
+  }
+
+  const session: TicketSession = {
+    ownerId: parsed.ownerId,
+    type: parsed.type,
+    witnessIds,
+    createdAt: thread.createdTimestamp ?? Date.now(),
+  };
+  ticketSessions.set(thread.id, session);
+  return session;
+}
+
+async function fetchMessagesPaginated(
+  channel: GuildTextBasedChannel,
+  max: number
+): Promise<Message[]> {
+  const all: Message[] = [];
+  let before: string | undefined;
+  while (all.length < max) {
+    const batch = await channel.messages.fetch({
+      limit: Math.min(100, max - all.length),
+      ...(before ? { before } : {}),
+    });
+    if (batch.size === 0) break;
+    all.push(...batch.values());
+    before = batch.last()?.id;
+    if (batch.size < 100) break;
+  }
+  return all; // mais recentes primeiro
+}
 
 function formatCreatedAt(timestamp: number): string {
   const seconds = Math.floor(timestamp / 1000);
@@ -440,11 +502,10 @@ async function ensureTicketPanelMessage(clientInstance: Client): Promise<void> {
 }
 
 async function generateTicketTranscript(
-  thread: PrivateThreadChannel,
+  thread: AnyThreadChannel,
   session?: TicketSession
 ): Promise<AttachmentBuilder> {
-  const fetched = await thread.messages.fetch({ limit: 100 });
-  const orderedMessages = Array.from(fetched.values()).reverse();
+  const orderedMessages = (await fetchMessagesPaginated(thread, 5000)).reverse();
 
   const headerLines = [
     "==================================================",
@@ -452,6 +513,7 @@ async function generateTicketTranscript(
     `Thread: ${thread.name} (${thread.id})`,
     `Tipo: ${session?.type ? session.type.toUpperCase() : "ATENDIMENTO"}`,
     `Aberto por: ${session?.ownerId ?? "Desconhecido"}`,
+    `Testemunhas: ${session?.witnessIds.length ? session.witnessIds.join(", ") : "Nenhuma"}`,
     `Gerado em: ${new Date().toLocaleString("pt-BR")}`,
     "==================================================",
     "",
@@ -497,25 +559,17 @@ function buildRulesEmbeds(): EmbedBuilder[] {
     .setColor(RULES_COLOR)
     .setImage(RULES_BANNER_URL);
 
-  const dividerEmbed1 = new EmbedBuilder()
-    .setColor(RULES_COLOR)
-    .setImage(DIVIDER_BAR_URL);
-
   const block1Embed = new EmbedBuilder()
     .setColor(RULES_COLOR)
     .setTitle(RULES_BLOCK_1_TITLE)
     .setDescription(RULES_BLOCK_1_DESCRIPTION);
-
-  const dividerEmbed2 = new EmbedBuilder()
-    .setColor(RULES_COLOR)
-    .setImage(DIVIDER_BAR_URL);
 
   const block2Embed = new EmbedBuilder()
     .setColor(RULES_COLOR)
     .setTitle(RULES_BLOCK_2_TITLE)
     .setDescription(RULES_BLOCK_2_DESCRIPTION);
 
-  return [bannerEmbed, dividerEmbed1, block1Embed, dividerEmbed2, block2Embed];
+  return [bannerEmbed, block1Embed, block2Embed];
 }
 
 async function ensureRulesMessages(clientInstance: Client): Promise<void> {
@@ -564,7 +618,7 @@ async function ensureRulesMessages(clientInstance: Client): Promise<void> {
       await textChannel.send({ embeds: [embed] });
     }
 
-    console.log("Sequência de 5 mensagens de regras enviada com sucesso.");
+    console.log("Sequência de mensagens de regras enviada com sucesso.");
   } catch (error) {
     console.error("Erro ao configurar mensagens de regras:", error);
   }
@@ -674,7 +728,7 @@ async function handleCommands(message: Message): Promise<void> {
   if (command === "add" || command === "testemunha") {
     if (!message.channel.isThread()) return;
 
-    const session = ticketSessions.get(message.channel.id);
+    const session = await getTicketSession(message.channel);
     const isStaff =
       (TICKET_STAFF_ROLE_ID && message.member.roles.cache.has(TICKET_STAFF_ROLE_ID)) ||
       message.member.permissions.has(PermissionFlagsBits.ManageThreads);
@@ -789,8 +843,8 @@ async function handleCommands(message: Message): Promise<void> {
 
       if (targetUser) {
         const twoWeeksAgo = Date.now() - 14 * 24 * 60 * 60 * 1000;
-        const fetched = await targetChannel.messages.fetch({ limit: 100 });
-        const userMessages = Array.from(fetched.values()).filter(
+        const fetched = await fetchMessagesPaginated(targetChannel, 500);
+        const userMessages = fetched.filter(
           (msg) =>
             Boolean(msg) &&
             !msg.partial &&
@@ -879,22 +933,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
 
       const activeThreads = await interaction.channel.threads.fetchActive();
-      const userOpenThreads = activeThreads.threads.filter((thread) => {
-        const session = ticketSessions.get(thread.id);
-        if (session) {
-          return session.ownerId === interaction.user.id && !thread.archived;
-        }
-        return (
+      const userOpenThreads = activeThreads.threads.filter(
+        (thread) =>
           !thread.archived &&
-          (thread.name.endsWith(`-${interaction.user.id}`) ||
-            thread.name.includes(
-              interaction.user.username
-                .toLowerCase()
-                .replace(/[^a-z0-9-]/g, "")
-                .slice(0, 15)
-            ))
-        );
-      });
+          parseTicketName(thread.name)?.ownerId === interaction.user.id
+      );
 
       if (userOpenThreads.size >= MAX_OPEN_TICKETS_PER_USER) {
         await interaction.reply({
@@ -908,10 +951,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
         interaction.user.username
           .toLowerCase()
           .replace(/[^a-z0-9-]/g, "")
-          .slice(0, 18) || interaction.user.id;
+          .slice(0, 18) || "user";
 
       const ticketType = isReport ? "denuncia" : "suporte";
-      const threadName = `${ticketType}-${sanitizedUsername}`;
+      const threadName = `${ticketType}-${sanitizedUsername}-${interaction.user.id}`;
 
       const thread = await interaction.channel.threads.create({
         name: threadName,
@@ -983,8 +1026,22 @@ client.on(Events.InteractionCreate, async (interaction) => {
     try {
       if (!interaction.channel || !interaction.channel.isThread()) return;
 
-      const thread = interaction.channel as PrivateThreadChannel;
-      const session = ticketSessions.get(thread.id);
+      const thread = interaction.channel;
+      const session = await getTicketSession(thread);
+
+      const closer = interaction.member as GuildMember;
+      const canClose =
+        session?.ownerId === interaction.user.id ||
+        (TICKET_STAFF_ROLE_ID && closer.roles.cache.has(TICKET_STAFF_ROLE_ID)) ||
+        closer.permissions.has(PermissionFlagsBits.ManageThreads);
+
+      if (!canClose) {
+        await interaction.reply({
+          content: "❗ Apenas o autor do ticket ou a staff pode fechá-lo.",
+          ephemeral: true,
+        });
+        return;
+      }
 
       await interaction.reply({
         content: "📑 Gerando transcript e fechando o ticket em 5 segundos...",
