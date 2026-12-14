@@ -67,6 +67,7 @@ const client = new Client({
 });
 
 const PREFIX = "!";
+const MAX_CLEAR_AMOUNT = 100;
 const WELCOME_COLOR = 0x22c55e;
 const LEAVE_COLOR = 0x15803d;
 const REGISTER_COLOR = 0x22c55e;
@@ -637,10 +638,10 @@ async function handleCommands(message: Message): Promise<void> {
     }
 
     const amount = Number(args[0]);
-    if (!Number.isInteger(amount) || amount < 1 || amount > 100) {
+    if (!Number.isInteger(amount) || amount < 1 || amount > MAX_CLEAR_AMOUNT) {
       const reply = await currentChannel.send(
-        "❗ Informe uma quantidade válida entre **1** e **100**.\n" +
-          "Exemplos: `!clear 10`, `!clear 10 @usuario` ou `!clear 10 #canal`"
+        `❗ Informe uma quantidade válida entre **1** e **${MAX_CLEAR_AMOUNT}**.\n` +
+          "Exemplos: `!clear 10`, `!clear 10 @usuario`, `!clear 10 #canal` ou `!clear 10 @usuario #canal`"
       );
       setTimeout(() => reply.delete().catch(() => null), 5000);
       return;
@@ -650,67 +651,42 @@ async function handleCommands(message: Message): Promise<void> {
     const targetUser = message.mentions.users.first();
     const botMember = message.guild.members.me;
 
-    // Caso 2: !clear 10 #canal
-    if (mentionedChannel) {
-      if (mentionedChannel.type !== ChannelType.GuildText) {
-        const reply = await currentChannel.send(
-          "❗ Mencione um canal de texto válido. Ex.: `!clear 10 #canal`"
-        );
-        setTimeout(() => reply.delete().catch(() => null), 4000);
-        return;
-      }
-
-      const targetChannel = mentionedChannel as TextChannel;
-
-      if (!message.member.permissionsIn(targetChannel).has(PermissionFlagsBits.ManageMessages)) {
-        const reply = await currentChannel.send(
-          `❗ Você não tem permissão de **Gerenciar Mensagens** em <#${targetChannel.id}>.`
-        );
-        setTimeout(() => reply.delete().catch(() => null), 4000);
-        return;
-      }
-
-      if (!botMember?.permissionsIn(targetChannel).has(PermissionFlagsBits.ManageMessages)) {
-        const reply = await currentChannel.send(
-          `❗ Eu não tenho permissão de **Gerenciar Mensagens** em <#${targetChannel.id}>.`
-        );
-        setTimeout(() => reply.delete().catch(() => null), 4000);
-        return;
-      }
-
-      try {
-        await message.delete().catch(() => null);
-        const deleted = await targetChannel.bulkDelete(amount, true);
-
-        const confirmation = await currentChannel.send(
-          `🧹 **${deleted.size}** ${deleted.size === 1 ? "mensagem apagada" : "mensagens apagadas"} em <#${targetChannel.id}> por <@${message.author.id}>.`
-        );
-        setTimeout(() => confirmation.delete().catch(() => null), 4000);
-      } catch (error) {
-        console.error("Erro ao executar !clear em canal mencionado:", error);
-        const reply = await currentChannel.send(
-          "❌ Não foi possível apagar as mensagens no canal mencionado (mensagens com mais de 14 dias não podem ser apagadas em massa)."
-        );
-        setTimeout(() => reply.delete().catch(() => null), 5000);
-      }
-      return;
-    }
-
-    if (!botMember?.permissionsIn(currentChannel).has(PermissionFlagsBits.ManageMessages)) {
+    if (mentionedChannel && mentionedChannel.type !== ChannelType.GuildText) {
       const reply = await currentChannel.send(
-        "❗ Eu não tenho permissão de **Gerenciar Mensagens** neste canal."
+        "❗ Mencione um canal de texto válido. Ex.: `!clear 10 #canal`"
       );
       setTimeout(() => reply.delete().catch(() => null), 4000);
       return;
     }
 
-    // Caso 1: !clear 10 @usuario (no canal atual)
-    if (targetUser) {
-      try {
-        await message.delete().catch(() => null);
+    const targetChannel = mentionedChannel
+      ? (mentionedChannel as TextChannel)
+      : currentChannel;
 
+    if (!message.member.permissionsIn(targetChannel).has(PermissionFlagsBits.ManageMessages)) {
+      const reply = await currentChannel.send(
+        `❗ Você não tem permissão de **Gerenciar Mensagens** em <#${targetChannel.id}>.`
+      );
+      setTimeout(() => reply.delete().catch(() => null), 4000);
+      return;
+    }
+
+    if (!botMember?.permissionsIn(targetChannel).has(PermissionFlagsBits.ManageMessages)) {
+      const reply = await currentChannel.send(
+        `❗ Eu não tenho permissão de **Gerenciar Mensagens** em <#${targetChannel.id}>.`
+      );
+      setTimeout(() => reply.delete().catch(() => null), 4000);
+      return;
+    }
+
+    try {
+      await message.delete().catch(() => null);
+
+      let deletedCount = 0;
+
+      if (targetUser) {
         const twoWeeksAgo = Date.now() - 14 * 24 * 60 * 60 * 1000;
-        const fetched = await currentChannel.messages.fetch({ limit: 100 });
+        const fetched = await targetChannel.messages.fetch({ limit: 100 });
         const userMessages = Array.from(fetched.values())
           .filter(
             (msg) =>
@@ -720,35 +696,30 @@ async function handleCommands(message: Message): Promise<void> {
 
         if (userMessages.length === 0) {
           const reply = await currentChannel.send(
-            `ℹ️ Nenhuma mensagem recente de <@${targetUser.id}> foi encontrada neste canal.`
+            `ℹ️ Nenhuma mensagem recente de <@${targetUser.id}> foi encontrada em <#${targetChannel.id}>.`
           );
           setTimeout(() => reply.delete().catch(() => null), 4000);
           return;
         }
 
-        const deleted = await currentChannel.bulkDelete(userMessages, true);
-
-        const confirmation = await currentChannel.send(
-          `🧹 **${deleted.size}** ${deleted.size === 1 ? "mensagem" : "mensagens"} de <@${targetUser.id}> ${deleted.size === 1 ? "apagada" : "apagadas"} por <@${message.author.id}>.`
-        );
-        setTimeout(() => confirmation.delete().catch(() => null), 4000);
-      } catch (error) {
-        console.error("Erro ao executar !clear por usuário:", error);
-        const reply = await currentChannel.send(
-          "❌ Não foi possível apagar as mensagens desse usuário."
-        );
-        setTimeout(() => reply.delete().catch(() => null), 5000);
+        const deleted = await targetChannel.bulkDelete(userMessages, true);
+        deletedCount = deleted.size;
+      } else {
+        const deleted = await targetChannel.bulkDelete(amount, true);
+        deletedCount = deleted.size;
       }
-      return;
-    }
 
-    // Caso padrão: !clear 10 (no canal atual)
-    try {
-      await message.delete().catch(() => null);
-      const deleted = await currentChannel.bulkDelete(amount, true);
+      const targetText =
+        targetUser && mentionedChannel
+          ? ` de <@${targetUser.id}> em <#${targetChannel.id}>`
+          : targetUser
+            ? ` de <@${targetUser.id}>`
+            : mentionedChannel
+              ? ` em <#${targetChannel.id}>`
+              : "";
 
       const confirmation = await currentChannel.send(
-        `🧹 **${deleted.size}** ${deleted.size === 1 ? "mensagem apagada" : "mensagens apagadas"} por <@${message.author.id}>.`
+        `🧹 **${deletedCount}** ${deletedCount === 1 ? "mensagem apagada" : "mensagens apagadas"}${targetText} por <@${message.author.id}>.`
       );
       setTimeout(() => confirmation.delete().catch(() => null), 4000);
     } catch (error) {
