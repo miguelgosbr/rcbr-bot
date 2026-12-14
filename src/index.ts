@@ -283,6 +283,7 @@ function buildTicketPanelMessage(guild: Guild): {
   return { embeds: [embed], components: [row] };
 }
 
+<<<<<<< HEAD
 function messageHasTicketPanelButton(msg: Message): boolean {
   return msg.components.some((row) => {
     if (row.type !== ComponentType.ActionRow) return false;
@@ -297,6 +298,8 @@ function messageHasTicketPanelButton(msg: Message): boolean {
   });
 }
 
+=======
+>>>>>>> 46802f48e0c6fda3f8692596d4aa8222c66be092
 async function ensureTicketPanelMessage(clientInstance: Client): Promise<void> {
   if (!TICKET_PANEL_CHANNEL_ID) {
     console.log(
@@ -316,7 +319,16 @@ async function ensureTicketPanelMessage(clientInstance: Client): Promise<void> {
     const fetchedMessages = await textChannel.messages.fetch({ limit: 20 });
     const existingPanel = fetchedMessages.find(
       (msg) =>
+<<<<<<< HEAD
         msg.author.id === clientInstance.user?.id && messageHasTicketPanelButton(msg)
+=======
+        msg.author.id === clientInstance.user?.id &&
+        msg.components.some((row) =>
+          row.components.some(
+            (comp) => "customId" in comp && comp.customId === TICKET_REPORT_BUTTON_ID
+          )
+        )
+>>>>>>> 46802f48e0c6fda3f8692596d4aa8222c66be092
     );
 
     const payload = buildTicketPanelMessage(textChannel.guild);
