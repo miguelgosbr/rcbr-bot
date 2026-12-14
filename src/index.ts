@@ -82,6 +82,7 @@ const CITIZEN_ROLE_ID = "1580715504606117889";
 const TICKET_PANEL_CHANNEL_ID = "1582036777391366244";
 const TICKET_STAFF_ROLE_ID = "1582036276259852369";
 const TICKET_LOGS_CHANNEL_ID = "1582036967099473920";
+const CLEAR_LOGS_CHANNEL_ID = TICKET_LOGS_CHANNEL_ID;
 
 const MAX_OPEN_TICKETS_PER_USER = 3;
 const MAX_WITNESSES_PER_TICKET = 5;
@@ -238,6 +239,107 @@ const ticketSessions = new Map<string, TicketSession>();
 function formatCreatedAt(timestamp: number): string {
   const seconds = Math.floor(timestamp / 1000);
   return `<t:${seconds}:R>`;
+}
+
+function buildClearTranscriptAttachment(params: {
+  guild: Guild;
+  targetChannel: TextChannel;
+  executor: User;
+  targetUser?: User;
+  messages: Message[];
+}): AttachmentBuilder {
+  const { guild, targetChannel, executor, targetUser, messages } = params;
+  const orderedMessages = [...messages].reverse();
+
+  const headerLines = [
+    "==================================================",
+    `TRANSCRIPT DE LIMPEZA (!clear) - ${guild.name}`,
+    `Canal alvo: #${targetChannel.name} (${targetChannel.id})`,
+    `Executado por: ${executor.tag} (${executor.id})`,
+    `Filtro de usuário: ${targetUser ? `${targetUser.tag} (${targetUser.id})` : "Nenhum"}`,
+    `Mensagens apagadas: ${orderedMessages.length}`,
+    `Gerado em: ${new Date().toLocaleString("pt-BR")}`,
+    "==================================================",
+    "",
+  ];
+
+  const messageLines = orderedMessages.map((msg) => {
+    const timestamp = msg.createdAt.toLocaleString("pt-BR");
+    const authorTag = `${msg.author.tag} (${msg.author.id})`;
+    const content = msg.content || "[Embed / Anexo]";
+    const attachments =
+      msg.attachments.size > 0
+        ? ` | Anexos: ${msg.attachments.map((a) => a.url).join(", ")}`
+        : "";
+    return `[${timestamp}] ${authorTag}: ${content}${attachments}`;
+  });
+
+  const fullText = [...headerLines, ...messageLines].join("\n");
+  const safeChannelName = targetChannel.name.replace(/[^a-zA-Z0-9_-]/g, "_");
+  return new AttachmentBuilder(Buffer.from(fullText, "utf-8"), {
+    name: `clear-${safeChannelName}-${Date.now()}.txt`,
+  });
+}
+
+async function sendClearLog(params: {
+  guild: Guild;
+  currentChannel: TextChannel;
+  targetChannel: TextChannel;
+  executor: User;
+  targetUser?: User;
+  deletedCount: number;
+  deletedMessages: Message[];
+}): Promise<void> {
+  if (!CLEAR_LOGS_CHANNEL_ID) return;
+
+  try {
+    const logChannel = await params.guild.channels
+      .fetch(CLEAR_LOGS_CHANNEL_ID)
+      .catch(() => null);
+    if (!logChannel || !logChannel.isTextBased()) return;
+
+    const embed = new EmbedBuilder()
+      .setColor(0x22c55e)
+      .setTitle("🧹 Log de Limpeza (!clear)")
+      .addFields(
+        { name: "Moderador", value: `<@${params.executor.id}>`, inline: true },
+        { name: "Canal Alvo", value: `<#${params.targetChannel.id}>`, inline: true },
+        {
+          name: "Mensagens Apagadas",
+          value: `**${params.deletedCount}**`,
+          inline: true,
+        },
+        {
+          name: "Usuário Filtrado",
+          value: params.targetUser ? `<@${params.targetUser.id}>` : "Todos",
+          inline: true,
+        },
+        {
+          name: "Executado em",
+          value: `<#${params.currentChannel.id}>`,
+          inline: true,
+        }
+      )
+      .setTimestamp();
+
+    const transcriptAttachment =
+      params.deletedMessages.length > 0
+        ? buildClearTranscriptAttachment({
+            guild: params.guild,
+            targetChannel: params.targetChannel,
+            executor: params.executor,
+            targetUser: params.targetUser,
+            messages: params.deletedMessages,
+          })
+        : undefined;
+
+    await (logChannel as TextChannel).send({
+      embeds: [embed],
+      ...(transcriptAttachment ? { files: [transcriptAttachment] } : {}),
+    });
+  } catch (error) {
+    console.error("Erro ao enviar log do !clear:", error);
+  }
 }
 
 function buildTicketPanelMessage(guild: Guild): {
@@ -683,18 +785,21 @@ async function handleCommands(message: Message): Promise<void> {
       await message.delete().catch(() => null);
 
       let deletedCount = 0;
+      let deletedMessages: Message[] = [];
 
       if (targetUser) {
         const twoWeeksAgo = Date.now() - 14 * 24 * 60 * 60 * 1000;
         const fetched = await targetChannel.messages.fetch({ limit: 100 });
-        const userMessages = Array.from(fetched.values())
-          .filter(
-            (msg) =>
-              msg.author.id === targetUser.id && msg.createdTimestamp > twoWeeksAgo
-          )
-          .slice(0, amount);
+        const userMessages = Array.from(fetched.values()).filter(
+          (msg) =>
+            Boolean(msg) &&
+            !msg.partial &&
+            msg.author.id === targetUser.id &&
+            msg.createdTimestamp > twoWeeksAgo
+        ) as Message[];
+        const candidates = userMessages.slice(0, amount);
 
-        if (userMessages.length === 0) {
+        if (candidates.length === 0) {
           const reply = await currentChannel.send(
             `ℹ️ Nenhuma mensagem recente de <@${targetUser.id}> foi encontrada em <#${targetChannel.id}>.`
           );
@@ -702,12 +807,28 @@ async function handleCommands(message: Message): Promise<void> {
           return;
         }
 
-        const deleted = await targetChannel.bulkDelete(userMessages, true);
+        const deleted = await targetChannel.bulkDelete(candidates, true);
         deletedCount = deleted.size;
+        deletedMessages = candidates.filter((msg) => deleted.has(msg.id));
       } else {
-        const deleted = await targetChannel.bulkDelete(amount, true);
+        const fetched = await targetChannel.messages.fetch({ limit: amount });
+        const candidates = Array.from(fetched.values()).filter(
+          (msg) => Boolean(msg) && !msg.partial
+        ) as Message[];
+        const deleted = await targetChannel.bulkDelete(candidates, true);
         deletedCount = deleted.size;
+        deletedMessages = candidates.filter((msg) => deleted.has(msg.id));
       }
+
+      await sendClearLog({
+        guild: message.guild,
+        currentChannel,
+        targetChannel,
+        executor: message.author,
+        targetUser,
+        deletedCount,
+        deletedMessages,
+      });
 
       const targetText =
         targetUser && mentionedChannel
