@@ -2,6 +2,11 @@ import {
   ActionRowBuilder,
   AnyThreadChannel,
   GuildTextBasedChannel,
+  Interaction,
+  ModalBuilder,
+  StringSelectMenuBuilder,
+  TextInputBuilder,
+  TextInputStyle,
   AttachmentBuilder,
   ButtonBuilder,
   ButtonStyle,
@@ -254,6 +259,11 @@ const COMMAND_LIST: { usage: string; description: string; staffOnly?: boolean }[
   {
     usage: '!ban @usuario "motivo"',
     description: "Bane o usuário (aceita ID de quem já saiu), avisa no privado e registra no canal de logs.",
+    staffOnly: true,
+  },
+  {
+    usage: "!resetficha @usuario",
+    description: "Apaga a ficha de cidadania registrada de um usuário, para ele poder preencher de novo.",
     staffOnly: true,
   },
   {
@@ -1053,6 +1063,723 @@ async function handleKickBan(
   );
 }
 
+// ---------------------------------------------------------------------------
+// Verificação: ficha de cidadania ("Criar meu personagem")
+// ---------------------------------------------------------------------------
+const VERIFICATION_CHANNEL_ID = env.VERIFICATION_CHANNEL_ID || "1582070541781569626";
+const WHITELIST_CHANNEL_ID = env.WHITELIST_CHANNEL_ID || "1582071201923338352";
+const VERIFICATION_BANNER_URL =
+  "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/Verificacao.jpg";
+
+const GAME_YEAR_OFFSET = 6; // data do jogo = data real com o ano + 6
+const MIN_AGE = 1;
+const MAX_AGE = 95;
+const FICHA_PHOTO_TIMEOUT_MS = 5 * 60 * 1000;
+const FICHA_DRAFT_TTL_MS = 30 * 60 * 1000;
+const MAX_PHOTO_BYTES = 8 * 1024 * 1024;
+
+const VERIF_START_BUTTON_ID = "rcbr_verif_start";
+const VERIF_ORIGIN_SELECT_ID = "rcbr_verif_origin";
+const VERIF_INFO_MODAL_ID = "rcbr_verif_info_modal";
+const VERIF_RETRY_BUTTON_ID = "rcbr_verif_retry";
+const VERIF_GENDER_SELECT_ID = "rcbr_verif_gender";
+const VERIF_SOCIAL_SELECT_ID = "rcbr_verif_social";
+const VERIF_CONTINUE_BUTTON_ID = "rcbr_verif_continue";
+const VERIF_CONFIRM_BUTTON_ID = "rcbr_verif_confirm";
+const VERIF_CANCEL_BUTTON_ID = "rcbr_verif_cancel";
+
+const ORIGIN_OPTIONS = [
+  { value: "nasceu", label: "Nasceu em RC Brasil" },
+  { value: "visto", label: "Chegou de fora (com visto)" },
+  { value: "sem_docs", label: "Chegou de fora (sem documentos)" },
+];
+const GENDER_OPTIONS = [
+  { value: "masculino", label: "Masculino" },
+  { value: "feminino", label: "Feminino" },
+];
+const SOCIAL_OPTIONS = [
+  { value: "baixa", label: "Baixa", description: "Até 50 mil" },
+  { value: "media", label: "Média", description: "De 50 mil a 1 milhão" },
+  { value: "alta", label: "Alta", description: "Acima de 1 milhão" },
+];
+
+const MONTH_NAMES = [
+  "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+  "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro",
+];
+
+interface FichaDraft {
+  createdAt: number;
+  origin?: string;
+  name?: string;
+  age?: number;
+  birthDay?: number;
+  birthMonth?: number;
+  birthYear?: number;
+  family?: string;
+  gender?: string;
+  social?: string;
+}
+
+interface Application {
+  status: "pending" | "approved" | "refused";
+  name: string;
+  origin: string;
+  age: number;
+  birth: string; // dd/mm/aaaa (ano do jogo)
+  family: string;
+  gender: string;
+  social: string;
+  submittedAt: string;
+  whitelistMessageId?: string;
+}
+
+const fichaDrafts = new Map<string, FichaDraft>();
+const fichaInProgress = new Set<string>();
+
+function labelOf(options: { value: string; label: string }[], value: string): string {
+  return options.find((o) => o.value === value)?.label ?? value;
+}
+
+function getDraft(userId: string): FichaDraft | undefined {
+  const draft = fichaDrafts.get(userId);
+  if (draft && Date.now() - draft.createdAt > FICHA_DRAFT_TTL_MS) {
+    fichaDrafts.delete(userId);
+    return undefined;
+  }
+  return draft;
+}
+
+function getGameToday(): { day: number; month: number; year: number } {
+  const [y, m, d] = new Date()
+    .toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" })
+    .split("-")
+    .map(Number);
+  return { day: d, month: m, year: y + GAME_YEAR_OFFSET };
+}
+
+function formatGameDate(): string {
+  const today = getGameToday();
+  return `${today.day} de ${MONTH_NAMES[today.month - 1]} de ${today.year}`;
+}
+
+function computeBirthYear(age: number, day: number, month: number): number {
+  const today = getGameToday();
+  const hadBirthday = month < today.month || (month === today.month && day <= today.day);
+  return today.year - age - (hadBirthday ? 0 : 1);
+}
+
+function isImageAttachment(att: { contentType?: string | null; name?: string | null }): boolean {
+  return (
+    Boolean(att.contentType?.startsWith("image/")) ||
+    /\.(png|jpe?g|webp|gif)$/i.test(att.name ?? "")
+  );
+}
+
+function buildVerificationMessage(guild: Guild): {
+  embeds: EmbedBuilder[];
+  components: ActionRowBuilder<ButtonBuilder>[];
+} {
+  const guildIcon = guild.iconURL({ size: 128 });
+
+  const embed = new EmbedBuilder()
+    .setColor(TICKET_COLOR)
+    .setAuthor({
+      name: "RC BRASIL RP · REGISTRO DE CIDADANIA",
+      ...(guildIcon ? { iconURL: guildIcon } : {}),
+    })
+    .setTitle("Comece sua vida em RC Brasil")
+    .setDescription(
+      "Registre seu personagem em quatro passos curtos:\n\n" +
+        "> **1.** De onde você vem: nasceu em RC Brasil ou chegou de fora (com visto ou sem documentos)\n" +
+        "> **2.** Quem você é: nome, idade e aniversário\n" +
+        "> **3.** Contexto: gênero, classe social e se tem familiar entre os players\n" +
+        "> **4.** Revisão antes de virar documento\n\n" +
+        "**Nome do personagem:** ao confirmar, seu apelido neste servidor será alterado para esse nome.\n" +
+        `**Idade:** escreva a idade e o dia/mês do aniversário. Hoje em RC Brasil é **${formatGameDate()}**; o ano de nascimento é calculado. Faixa aceita: ${MIN_AGE} a ${MAX_AGE} anos.`
+    )
+    .setImage(VERIFICATION_BANNER_URL)
+    .setFooter({ text: "RC Brasil RP · Registro de Cidadania" });
+
+  const button = new ButtonBuilder()
+    .setCustomId(VERIF_START_BUTTON_ID)
+    .setLabel("Criar meu personagem")
+    .setStyle(ButtonStyle.Success);
+
+  return {
+    embeds: [embed],
+    components: [new ActionRowBuilder<ButtonBuilder>().addComponents(button)],
+  };
+}
+
+function messageHasButton(msg: Message, customId: string): boolean {
+  return msg.components.some((row) => {
+    if (row.type !== ComponentType.ActionRow) return false;
+    const raw = row.toJSON() as { components?: Array<{ custom_id?: string }> };
+    return raw.components?.some((c) => c.custom_id === customId) ?? false;
+  });
+}
+
+// A data do jogo avança todo dia, então a mensagem é reconferida de hora em hora
+async function ensureVerificationMessage(clientInstance: Client): Promise<void> {
+  try {
+    const channel = await clientInstance.channels.fetch(VERIFICATION_CHANNEL_ID);
+    if (!channel || channel.type !== ChannelType.GuildText) {
+      console.error("Canal de verificação inválido:", VERIFICATION_CHANNEL_ID);
+      return;
+    }
+    const textChannel = channel as TextChannel;
+    const payload = buildVerificationMessage(textChannel.guild);
+    const recent = await textChannel.messages.fetch({ limit: 20 });
+    const existing = recent.find(
+      (m) =>
+        m.author.id === clientInstance.user?.id && messageHasButton(m, VERIF_START_BUTTON_ID)
+    );
+
+    if (!existing) {
+      await textChannel.send(payload);
+      console.log("Mensagem de verificação enviada.");
+      return;
+    }
+
+    const same =
+      existing.embeds[0]?.description === payload.embeds[0].data.description &&
+      existing.embeds[0]?.image?.url === VERIFICATION_BANNER_URL;
+    if (!same) {
+      await existing.edit(payload);
+      console.log("Mensagem de verificação atualizada.");
+    }
+  } catch (error) {
+    console.error("Erro ao configurar a mensagem de verificação:", error);
+  }
+}
+
+function buildInfoModal(draft: FichaDraft): ModalBuilder {
+  const name = new TextInputBuilder()
+    .setCustomId("name")
+    .setLabel("Nome completo do personagem")
+    .setStyle(TextInputStyle.Short)
+    .setMinLength(5)
+    .setMaxLength(40)
+    .setRequired(true);
+  if (draft.name) name.setValue(draft.name);
+
+  const age = new TextInputBuilder()
+    .setCustomId("age")
+    .setLabel(`Idade do personagem (${MIN_AGE} a ${MAX_AGE})`)
+    .setStyle(TextInputStyle.Short)
+    .setMinLength(1)
+    .setMaxLength(2)
+    .setRequired(true);
+  if (draft.age) age.setValue(String(draft.age));
+
+  const birthday = new TextInputBuilder()
+    .setCustomId("birthday")
+    .setLabel("Aniversário (dia/mês) — ex.: 25/12")
+    .setStyle(TextInputStyle.Short)
+    .setPlaceholder("25/12")
+    .setMinLength(3)
+    .setMaxLength(5)
+    .setRequired(true);
+  if (draft.birthDay && draft.birthMonth) {
+    birthday.setValue(`${draft.birthDay}/${draft.birthMonth}`);
+  }
+
+  const family = new TextInputBuilder()
+    .setCustomId("family")
+    .setLabel("Familiar entre os players (opcional)")
+    .setStyle(TextInputStyle.Short)
+    .setMaxLength(60)
+    .setRequired(false);
+  if (draft.family) family.setValue(draft.family);
+
+  return new ModalBuilder()
+    .setCustomId(VERIF_INFO_MODAL_ID)
+    .setTitle("Quem é o seu personagem?")
+    .addComponents(
+      new ActionRowBuilder<TextInputBuilder>().addComponents(name),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(age),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(birthday),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(family)
+    );
+}
+
+function buildOriginStep(): { content: string; components: ActionRowBuilder<StringSelectMenuBuilder>[] } {
+  const select = new StringSelectMenuBuilder()
+    .setCustomId(VERIF_ORIGIN_SELECT_ID)
+    .setPlaceholder("Selecione de onde seu personagem vem")
+    .addOptions(ORIGIN_OPTIONS);
+  return {
+    content: "**Passo 1 de 4 — De onde você vem?**",
+    components: [new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select)],
+  };
+}
+
+function buildContextStep(): {
+  content: string;
+  components: ActionRowBuilder<StringSelectMenuBuilder | ButtonBuilder>[];
+} {
+  const gender = new StringSelectMenuBuilder()
+    .setCustomId(VERIF_GENDER_SELECT_ID)
+    .setPlaceholder("Gênero do personagem")
+    .addOptions(GENDER_OPTIONS);
+  const social = new StringSelectMenuBuilder()
+    .setCustomId(VERIF_SOCIAL_SELECT_ID)
+    .setPlaceholder("Classe social do personagem")
+    .addOptions(SOCIAL_OPTIONS);
+  const next = new ButtonBuilder()
+    .setCustomId(VERIF_CONTINUE_BUTTON_ID)
+    .setLabel("Continuar")
+    .setStyle(ButtonStyle.Success);
+
+  return {
+    content:
+      "**Passo 3 de 4 — Contexto**\n" +
+      "Escolha o gênero e a classe social do personagem, depois clique em **Continuar**.\n" +
+      "> 🟤 **Baixa:** até 50 mil\n> 🟡 **Média:** de 50 mil a 1 milhão\n> 🟢 **Alta:** acima de 1 milhão",
+    components: [
+      new ActionRowBuilder<StringSelectMenuBuilder | ButtonBuilder>().addComponents(gender),
+      new ActionRowBuilder<StringSelectMenuBuilder | ButtonBuilder>().addComponents(social),
+      new ActionRowBuilder<StringSelectMenuBuilder | ButtonBuilder>().addComponents(next),
+    ],
+  };
+}
+
+function birthString(draft: FichaDraft): string {
+  const dd = String(draft.birthDay).padStart(2, "0");
+  const mm = String(draft.birthMonth).padStart(2, "0");
+  return `${dd}/${mm}/${draft.birthYear}`;
+}
+
+function buildReviewStep(draft: FichaDraft): {
+  content: string;
+  embeds: EmbedBuilder[];
+  components: ActionRowBuilder<ButtonBuilder>[];
+} {
+  const embed = new EmbedBuilder()
+    .setColor(TICKET_COLOR)
+    .setTitle("Passo 4 de 4 — Revise sua ficha")
+    .addFields(
+      { name: "Nome", value: draft.name ?? "-", inline: true },
+      { name: "Origem", value: labelOf(ORIGIN_OPTIONS, draft.origin ?? ""), inline: true },
+      {
+        name: "Idade / Nascimento",
+        value: `${draft.age} anos · ${birthString(draft)}`,
+        inline: true,
+      },
+      { name: "Gênero", value: labelOf(GENDER_OPTIONS, draft.gender ?? ""), inline: true },
+      { name: "Classe social", value: labelOf(SOCIAL_OPTIONS, draft.social ?? ""), inline: true },
+      { name: "Familiar entre os players", value: draft.family || "Nenhum", inline: true }
+    )
+    .setFooter({ text: "Ao confirmar, você enviará a foto do personagem." });
+
+  const confirm = new ButtonBuilder()
+    .setCustomId(VERIF_CONFIRM_BUTTON_ID)
+    .setLabel("Confirmar e enviar foto")
+    .setStyle(ButtonStyle.Success);
+  const cancel = new ButtonBuilder()
+    .setCustomId(VERIF_CANCEL_BUTTON_ID)
+    .setLabel("Cancelar")
+    .setStyle(ButtonStyle.Secondary);
+
+  return {
+    content: "",
+    embeds: [embed],
+    components: [new ActionRowBuilder<ButtonBuilder>().addComponents(confirm, cancel)],
+  };
+}
+
+function buildFichaEmbed(app: Application, userId: string, imageName: string): EmbedBuilder {
+  return new EmbedBuilder()
+    .setColor(0xf59e0b)
+    .setTitle("📝 Nova ficha de cidadania")
+    .addFields(
+      { name: "Usuário", value: `<@${userId}>`, inline: true },
+      { name: "Personagem", value: app.name, inline: true },
+      { name: "Origem", value: labelOf(ORIGIN_OPTIONS, app.origin), inline: true },
+      { name: "Idade / Nascimento", value: `${app.age} anos · ${app.birth}`, inline: true },
+      { name: "Gênero", value: labelOf(GENDER_OPTIONS, app.gender), inline: true },
+      { name: "Classe social", value: labelOf(SOCIAL_OPTIONS, app.social), inline: true },
+      { name: "Familiar entre os players", value: app.family || "Nenhum" }
+    )
+    .setImage(`attachment://${imageName}`)
+    .setFooter({ text: `ID: ${userId} · Aguardando análise da staff` })
+    .setTimestamp();
+}
+
+// Abre uma thread privada, espera a foto do personagem e envia a ficha para a whitelist
+async function collectPhotoAndSubmit(
+  interaction: Interaction,
+  channel: TextChannel,
+  member: GuildMember,
+  draft: FichaDraft
+): Promise<void> {
+  const userId = member.id;
+  const guild = channel.guild;
+
+  const sanitized =
+    member.user.username
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, "")
+      .slice(0, 18) || "user";
+
+  const thread = await channel.threads.create({
+    name: `ficha-${sanitized}-${userId}`,
+    type: ChannelType.PrivateThread,
+    autoArchiveDuration: 60,
+    invitable: false,
+    reason: `Foto da ficha de ${member.user.tag}`,
+  });
+  await thread.members.add(userId);
+
+  if (interaction.isRepliable()) {
+    await interaction
+      .editReply({
+        content: `📸 Agora envie a **foto do personagem** aqui: <#${thread.id}> (você tem 5 minutos).`,
+        embeds: [],
+        components: [],
+      })
+      .catch(() => null);
+  }
+
+  await thread.send({
+    content: `<@${userId}>`,
+    embeds: [
+      new EmbedBuilder()
+        .setColor(TICKET_COLOR)
+        .setTitle("📸 Foto do personagem")
+        .setDescription(
+          "Envie **uma imagem** (anexada, não link) do seu personagem neste tópico.\n" +
+            "Você tem **5 minutos**. Depois do envio, sua ficha vai para a análise da staff."
+        ),
+    ],
+  });
+
+  const cleanup = async (delayMs: number) => {
+    setTimeout(() => thread.delete().catch(() => null), delayMs);
+  };
+
+  try {
+    const collected = await thread.awaitMessages({
+      filter: (m) => m.author.id === userId && m.attachments.some(isImageAttachment),
+      max: 1,
+      time: FICHA_PHOTO_TIMEOUT_MS,
+    });
+    const photoMessage = collected.first();
+
+    if (!photoMessage) {
+      await thread.send("⏰ Tempo esgotado. Volte ao canal de verificação e clique em **Criar meu personagem** de novo.");
+      await cleanup(10_000);
+      return;
+    }
+
+    const photo = photoMessage.attachments.find(isImageAttachment)!;
+    if (photo.size > MAX_PHOTO_BYTES) {
+      await thread.send("❌ A imagem passa de 8 MB. Reduza o tamanho e refaça o processo.");
+      await cleanup(10_000);
+      return;
+    }
+
+    const response = await fetch(photo.url);
+    if (!response.ok) throw new Error(`Falha ao baixar a imagem (${response.status})`);
+    const buffer = Buffer.from(await response.arrayBuffer());
+    const ext =
+      (photo.name?.split(".").pop() ?? "png").toLowerCase().replace(/[^a-z0-9]/g, "") || "png";
+    const imageName = `personagem.${ext}`;
+
+    const whitelist = await guild.channels.fetch(WHITELIST_CHANNEL_ID).catch(() => null);
+    if (!whitelist || !whitelist.isTextBased()) {
+      throw new Error("Canal da whitelist não encontrado");
+    }
+
+    const application: Application = {
+      status: "pending",
+      name: draft.name!,
+      origin: draft.origin!,
+      age: draft.age!,
+      birth: birthString(draft),
+      family: draft.family ?? "",
+      gender: draft.gender!,
+      social: draft.social!,
+      submittedAt: new Date().toISOString(),
+    };
+
+    const sent = await (whitelist as TextChannel).send({
+      embeds: [buildFichaEmbed(application, userId, imageName)],
+      files: [new AttachmentBuilder(buffer, { name: imageName })],
+    });
+    application.whitelistMessageId = sent.id;
+
+    try {
+      const record = getRecord(userId) ?? { userId };
+      record.application = application;
+      await saveRecord(record);
+    } catch (dbError) {
+      await sent.delete().catch(() => null);
+      throw dbError;
+    }
+
+    fichaDrafts.delete(userId);
+    await thread.send("✅ Ficha enviada para a análise da staff! Você será avisado no privado quando for avaliada.");
+    await cleanup(8_000);
+  } catch (error) {
+    console.error("Erro ao enviar ficha de cidadania:", error);
+    await thread
+      .send("❌ Ocorreu um erro ao enviar sua ficha. Tente novamente em instantes.")
+      .catch(() => null);
+    await cleanup(10_000);
+  }
+}
+
+async function handleVerificationInteraction(interaction: Interaction): Promise<void> {
+  const customId =
+    interaction.isButton() || interaction.isStringSelectMenu() || interaction.isModalSubmit()
+      ? interaction.customId
+      : "";
+  if (!customId.startsWith("rcbr_verif_")) return;
+  if (!interaction.guild || !interaction.member) return;
+
+  const userId = interaction.user.id;
+  const member = interaction.member as GuildMember;
+
+  try {
+    // ----- Botão "Criar meu personagem" -----
+    if (interaction.isButton() && customId === VERIF_START_BUTTON_ID) {
+      if (!dbChannel) {
+        await interaction.reply({
+          content: "❌ O sistema de fichas está indisponível no momento. Avise a staff.",
+          ephemeral: true,
+        });
+        return;
+      }
+      if (member.roles.cache.has(CITIZEN_ROLE_ID)) {
+        await interaction.reply({ content: "✅ Você já é cidadão!", ephemeral: true });
+        return;
+      }
+      const application = getRecord(userId)?.application as Application | undefined;
+      if (application?.status === "pending") {
+        await interaction.reply({
+          content: "⏳ Sua ficha já está em análise pela staff. Aguarde a resposta.",
+          ephemeral: true,
+        });
+        return;
+      }
+      if (fichaInProgress.has(userId)) {
+        await interaction.reply({
+          content: "⏳ Você já está enviando uma ficha. Termine pela thread aberta.",
+          ephemeral: true,
+        });
+        return;
+      }
+
+      fichaDrafts.set(userId, { createdAt: Date.now() });
+      await interaction.reply({ ...buildOriginStep(), ephemeral: true });
+      return;
+    }
+
+    // ----- Passo 1: origem -> abre o formulário do passo 2 -----
+    if (interaction.isStringSelectMenu() && customId === VERIF_ORIGIN_SELECT_ID) {
+      const draft = getDraft(userId);
+      if (!draft) {
+        await interaction.reply({
+          content: "⌛ Sessão expirada. Clique em **Criar meu personagem** de novo.",
+          ephemeral: true,
+        });
+        return;
+      }
+      draft.origin = interaction.values[0];
+      await interaction.showModal(buildInfoModal(draft));
+      return;
+    }
+
+    // ----- Tentar de novo (após erro no formulário) -----
+    if (interaction.isButton() && customId === VERIF_RETRY_BUTTON_ID) {
+      const draft = getDraft(userId);
+      if (!draft?.origin) {
+        await interaction.reply({
+          content: "⌛ Sessão expirada. Clique em **Criar meu personagem** de novo.",
+          ephemeral: true,
+        });
+        return;
+      }
+      await interaction.showModal(buildInfoModal(draft));
+      return;
+    }
+
+    // ----- Passo 2: formulário enviado -----
+    if (interaction.isModalSubmit() && customId === VERIF_INFO_MODAL_ID) {
+      const draft = getDraft(userId);
+      if (!draft?.origin) {
+        await interaction.reply({
+          content: "⌛ Sessão expirada. Clique em **Criar meu personagem** de novo.",
+          ephemeral: true,
+        });
+        return;
+      }
+
+      const name = interaction.fields.getTextInputValue("name").trim().replace(/\s+/g, " ");
+      const ageRaw = interaction.fields.getTextInputValue("age").trim();
+      const birthdayRaw = interaction.fields.getTextInputValue("birthday").trim();
+      const family = interaction.fields.getTextInputValue("family").trim();
+
+      // guarda o que foi digitado para pré-preencher se precisar tentar de novo
+      draft.name = name;
+      draft.family = family;
+
+      const errors: string[] = [];
+      const age = Number(ageRaw);
+      if (!Number.isInteger(age) || age < MIN_AGE || age > MAX_AGE) {
+        errors.push(`• A idade deve ser um número inteiro entre ${MIN_AGE} e ${MAX_AGE}.`);
+      } else {
+        draft.age = age;
+      }
+
+      const birthdayMatch = /^(\d{1,2})\s*[/.\-]\s*(\d{1,2})$/.exec(birthdayRaw);
+      let day = 0;
+      let month = 0;
+      if (!birthdayMatch) {
+        errors.push("• O aniversário deve estar no formato dia/mês, por exemplo `25/12`.");
+      } else {
+        day = Number(birthdayMatch[1]);
+        month = Number(birthdayMatch[2]);
+        draft.birthDay = day;
+        draft.birthMonth = month;
+      }
+
+      if (errors.length === 0) {
+        const birthYear = computeBirthYear(age, day, month);
+        const check = new Date(Date.UTC(birthYear, month - 1, day));
+        if (check.getUTCDate() !== day || check.getUTCMonth() !== month - 1) {
+          errors.push("• Essa data de aniversário não existe no calendário.");
+        } else {
+          draft.birthYear = birthYear;
+        }
+      }
+
+      if (errors.length > 0) {
+        const retry = new ButtonBuilder()
+          .setCustomId(VERIF_RETRY_BUTTON_ID)
+          .setLabel("Corrigir")
+          .setStyle(ButtonStyle.Primary);
+        await interaction.reply({
+          content: `❗ Corrija os dados:\n${errors.join("\n")}`,
+          components: [new ActionRowBuilder<ButtonBuilder>().addComponents(retry)],
+          ephemeral: true,
+        });
+        return;
+      }
+
+      const step3 = buildContextStep();
+      if (interaction.isFromMessage()) {
+        await interaction.update(step3);
+      } else {
+        await interaction.reply({ ...step3, ephemeral: true });
+      }
+      return;
+    }
+
+    // ----- Passo 3: gênero e classe social -----
+    if (
+      interaction.isStringSelectMenu() &&
+      (customId === VERIF_GENDER_SELECT_ID || customId === VERIF_SOCIAL_SELECT_ID)
+    ) {
+      const draft = getDraft(userId);
+      if (!draft) {
+        await interaction.reply({
+          content: "⌛ Sessão expirada. Clique em **Criar meu personagem** de novo.",
+          ephemeral: true,
+        });
+        return;
+      }
+      if (customId === VERIF_GENDER_SELECT_ID) draft.gender = interaction.values[0];
+      else draft.social = interaction.values[0];
+      await interaction.deferUpdate();
+      return;
+    }
+
+    if (interaction.isButton() && customId === VERIF_CONTINUE_BUTTON_ID) {
+      const draft = getDraft(userId);
+      if (!draft?.origin || !draft.name || !draft.age) {
+        await interaction.reply({
+          content: "⌛ Sessão expirada. Clique em **Criar meu personagem** de novo.",
+          ephemeral: true,
+        });
+        return;
+      }
+      if (!draft.gender || !draft.social) {
+        await interaction.reply({
+          content: "❗ Escolha o **gênero** e a **classe social** antes de continuar.",
+          ephemeral: true,
+        });
+        return;
+      }
+      await interaction.update(buildReviewStep(draft));
+      return;
+    }
+
+    // ----- Passo 4: cancelar / confirmar -----
+    if (interaction.isButton() && customId === VERIF_CANCEL_BUTTON_ID) {
+      fichaDrafts.delete(userId);
+      await interaction.update({
+        content: "✖️ Cadastro cancelado. Você pode recomeçar quando quiser.",
+        embeds: [],
+        components: [],
+      });
+      return;
+    }
+
+    if (interaction.isButton() && customId === VERIF_CONFIRM_BUTTON_ID) {
+      const draft = getDraft(userId);
+      if (
+        !draft?.origin || !draft.name || !draft.age || !draft.birthYear ||
+        !draft.gender || !draft.social
+      ) {
+        await interaction.reply({
+          content: "⌛ Sessão expirada. Clique em **Criar meu personagem** de novo.",
+          ephemeral: true,
+        });
+        return;
+      }
+      if (fichaInProgress.has(userId)) {
+        await interaction.reply({
+          content: "⏳ Você já está enviando uma ficha. Termine pela thread aberta.",
+          ephemeral: true,
+        });
+        return;
+      }
+      if (!interaction.channel || interaction.channel.type !== ChannelType.GuildText) {
+        await interaction.reply({
+          content: "❗ Use o botão no canal de verificação.",
+          ephemeral: true,
+        });
+        return;
+      }
+
+      fichaInProgress.add(userId);
+      await interaction.deferUpdate();
+      try {
+        await collectPhotoAndSubmit(interaction, interaction.channel as TextChannel, member, draft);
+      } finally {
+        fichaInProgress.delete(userId);
+      }
+      return;
+    }
+  } catch (error) {
+    console.error("Erro na verificação:", error);
+    if (interaction.isRepliable()) {
+      const payload = {
+        content: "❌ Ocorreu um erro. Tente novamente em instantes.",
+        ephemeral: true,
+      };
+      if (interaction.replied || interaction.deferred) {
+        await interaction.followUp(payload).catch(() => null);
+      } else {
+        await interaction.reply(payload).catch(() => null);
+      }
+    }
+  }
+}
+
 async function handleCommands(message: Message): Promise<void> {
   if (!message.guild || !message.member) return;
   if (!message.content.startsWith(PREFIX)) return;
@@ -1068,6 +1795,31 @@ async function handleCommands(message: Message): Promise<void> {
 
   if (command === "kick" || command === "ban") {
     await handleKickBan(message, command, args);
+    return;
+  }
+
+  if (command === "resetficha") {
+    const channel = message.channel as TextChannel;
+    if (!isStaffMember(message.member)) {
+      const reply = await channel.send("❗ Apenas a staff pode usar este comando.");
+      setTimeout(() => reply.delete().catch(() => null), 4000);
+      return;
+    }
+    const idMatch = /^<@!?(\d{17,20})>$|^(\d{17,20})$/.exec(args[0] ?? "");
+    const targetId = idMatch?.[1] ?? idMatch?.[2];
+    if (!targetId) {
+      await message.reply("❗ Uso correto: `!resetficha @usuario`");
+      return;
+    }
+    const record = getRecord(targetId);
+    if (!record?.application) {
+      await message.reply("ℹ️ Esse usuário não tem ficha registrada.");
+      return;
+    }
+    delete record.application;
+    fichaDrafts.delete(targetId);
+    await saveRecord(record);
+    await message.reply(`✅ Ficha de <@${targetId}> apagada. Ele já pode preencher de novo.`);
     return;
   }
 
@@ -1290,6 +2042,8 @@ client.once(Events.ClientReady, async (readyClient) => {
   await ensureRegisterMessages(readyClient);
   await ensureRulesMessages(readyClient);
   await ensureTicketPanelMessage(readyClient);
+  await ensureVerificationMessage(readyClient);
+  setInterval(() => ensureVerificationMessage(readyClient), 60 * 60 * 1000);
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
@@ -1620,5 +2374,7 @@ client.on(
     }
   }
 );
+
+client.on(Events.InteractionCreate, handleVerificationInteraction);
 
 client.login(DISCORD_TOKEN);
