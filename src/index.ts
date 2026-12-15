@@ -3517,12 +3517,11 @@ function buildRobloxMessage(guild: Guild): {
     })
     .setTitle("🎮 Entre na cidade")
     .setDescription(
-      "O RC Brasil Roleplay acontece em um **servidor privado do Roblox**. Para entrar:\n\n" +
-        "> **1.** Faça sua ficha e seja aprovado na whitelist em " +
-        `<#${VERIFICATION_CHANNEL_ID}>\n` +
-        "> **2.** Clique no botão abaixo para abrir o servidor no Roblox\n" +
-        "> **3.** Entre no jogo e comece sua vida na cidade\n\n" +
-        "🔒 *O link é exclusivo da comunidade. Não compartilhe com quem não faz parte do servidor.*"
+      "Você já faz parte da cidade! O RC Brasil Roleplay acontece em um **servidor privado do Roblox**. Para entrar:\n\n" +
+        "> **1.** Clique no botão abaixo para abrir o servidor no Roblox\n" +
+        "> **2.** Entre no jogo e comece (ou continue) a vida do seu personagem\n" +
+        `> **3.** Respeite as regras${RULES_CHANNEL_ID ? ` em <#${RULES_CHANNEL_ID}>` : ""} e curta o RP\n\n` +
+        "🔒 *O link é exclusivo dos cidadãos. Não compartilhe com quem não faz parte do servidor.*"
     )
     .setFooter({ text: "RC Brasil RP · Bom jogo!" });
 
