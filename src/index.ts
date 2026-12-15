@@ -218,9 +218,26 @@ function buildCommandsEmbed(): EmbedBuilder {
     .setDescription(publicCmds.join("\n\n"))
     .setFooter({ text: "RC Brasil RP" });
 
-  if (staffCmds.length > 0) {
-    embed.addFields({ name: "🛡️ Comandos da Staff", value: staffCmds.join("\n\n") });
+  // O Discord limita cada campo a 1024 caracteres: divide a lista da staff em vários campos
+  const chunks: string[] = [];
+  let current = "";
+  for (const cmd of staffCmds) {
+    const next = current ? `${current}\n\n${cmd}` : cmd;
+    if (next.length > 1000 && current) {
+      chunks.push(current);
+      current = cmd;
+    } else {
+      current = next;
+    }
   }
+  if (current) chunks.push(current);
+
+  chunks.forEach((value, index) => {
+    embed.addFields({
+      name: index === 0 ? "🛡️ Comandos da Staff" : "🛡️ Comandos da Staff (continuação)",
+      value,
+    });
+  });
   return embed;
 }
 
@@ -3641,7 +3658,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot) return;
-  await handleCommands(message);
+  try {
+    await handleCommands(message);
+  } catch (error) {
+    // Um comando com erro não pode derrubar o bot
+    console.error(`Erro ao executar o comando "${message.content.slice(0, 40)}":`, error);
+  }
 });
 
 client.on(Events.GuildMemberAdd, async (member: GuildMember) => {
