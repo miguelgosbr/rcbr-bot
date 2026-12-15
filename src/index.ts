@@ -175,6 +175,21 @@ const COMMAND_LIST: { usage: string; description: string; staffOnly?: boolean }[
     staffOnly: true,
   },
   {
+    usage: "!sc @usuario",
+    description: "Segunda chance: devolve ao servidor quem foi expulso por zerar os pontos, com 1 ponto.",
+    staffOnly: true,
+  },
+  {
+    usage: '!timeout @usuario <30m|2h|1d> "motivo"',
+    description: "Silencia o usuário pelo tempo informado (máx. 28 dias), avisa no privado e registra nos logs.",
+    staffOnly: true,
+  },
+  {
+    usage: "!untimeout @usuario",
+    description: "Remove o timeout de um usuário.",
+    staffOnly: true,
+  },
+  {
     usage: "!historico @usuario",
     description: "Mostra os pontos, avisos ativos e o histórico de advertências de um cidadão.",
     staffOnly: true,
@@ -2730,6 +2745,372 @@ async function handleHistory(message: Message, args: string[]): Promise<void> {
   await message.reply({ embeds: [embed] });
 }
 
+// ---------------------------------------------------------------------------
+// Segunda chance, recuperação de pontos, timeout manual e canal de punições
+// ---------------------------------------------------------------------------
+const PUNISHMENTS_CHANNEL_ID = env.PUNISHMENTS_CHANNEL_ID || "1582197330524774532";
+const MAX_TIMEOUT_MS = 28 * DAY_MS; // limite do Discord
+
+// !sc <@usuario|id>: devolve ao servidor quem foi expulso por zerar os pontos, com 1 ponto
+async function handleSecondChance(message: Message, args: string[]): Promise<void> {
+  const guild = message.guild!;
+  const staff = message.member!;
+  if (!isStaffMember(staff)) {
+    await message.reply("❗ Apenas a staff pode usar este comando.");
+    return;
+  }
+
+  const idMatch = /^<@!?(\d{17,20})>$|^(\d{17,20})$/.exec(args[0] ?? "");
+  const targetId = idMatch?.[1] ?? idMatch?.[2];
+  if (!targetId) {
+    await message.reply("❗ Uso correto: `!sc @usuario` ou `!sc <id>`");
+    return;
+  }
+
+  const record = getRecord(targetId);
+  if (!record || record.status !== "expelled") {
+    await message.reply("ℹ️ Esse usuário não foi expulso por zerar os pontos, então não precisa de segunda chance.");
+    return;
+  }
+
+  const member = await guild.members.fetch(targetId).catch(() => null);
+  if (!member) {
+    await message.reply("❗ O usuário precisa estar de volta ao servidor. Peça para ele entrar e use o comando de novo.");
+    return;
+  }
+
+  // Reaplica os cargos de cidadão a partir da ficha aprovada que já está salva
+  const character = record.character as
+    | { name: string; gender: string; nationality: string; birth: string }
+    | undefined;
+  const roleIds = [CITIZEN_ROLE_ID];
+  if (character) {
+    const gender = GENDER_ROLES.find((r) => r.value === character.gender);
+    const nationality = NATIONALITY_ROLES.find((r) => r.label === character.nationality);
+    const age = ageFromBirth(character.birth);
+    const ageRole = age === null ? undefined : AGE_ROLES.find((r) => r.value === suggestAgeRole(age));
+    for (const role of [gender, nationality, ageRole]) if (role) roleIds.push(role.roleId);
+  }
+
+  const now = new Date().toISOString();
+  const updated: UserRecord = structuredClone(record);
+  updated.score = 1;
+  updated.secondChance = { since: now, grantedBy: staff.id };
+  updated.lastWarningAt = now;
+  delete updated.status;
+  try {
+    await saveRecord(updated);
+  } catch (error) {
+    console.error("Erro ao salvar segunda chance:", error);
+    await message.reply("❌ Não consegui salvar no banco. Nada foi alterado.");
+    return;
+  }
+
+  let rolesOk = true;
+  try {
+    await member.roles.add(roleIds, `Segunda chance concedida por ${staff.user.tag}`);
+    if (member.roles.cache.has(UNKNOWN_ROLE_ID)) await member.roles.remove(UNKNOWN_ROLE_ID);
+  } catch (error) {
+    rolesOk = false;
+    console.error("Erro ao reaplicar cargos na segunda chance:", error);
+  }
+  const nicknameOk = character
+    ? await member.setNickname(character.name.slice(0, 32)).then(() => true).catch(() => false)
+    : true;
+
+  const dmSent = await sendDm(
+    member.user,
+    new EmbedBuilder()
+      .setColor(0xf59e0b)
+      .setTitle("🔁 Segunda chance concedida")
+      .setDescription(
+        `A staff de **${guild.name}** aceitou você de volta.\n\n` +
+          `• Você volta com **1/${INITIAL_SCORE}** ponto.\n` +
+          `• Para voltar a ter ${INITIAL_SCORE} pontos, você precisa ficar **30 dias sem receber nenhuma advertência**.\n` +
+          "• **Qualquer advertência durante esse período resulta em banimento permanente.**"
+      )
+      .setTimestamp()
+  );
+
+  await sendLogEmbed(
+    guild,
+    new EmbedBuilder()
+      .setColor(0xf59e0b)
+      .setTitle("🔁 Segunda chance concedida")
+      .addFields(
+        { name: "Usuário", value: `<@${targetId}>`, inline: true },
+        { name: "Concedida por", value: `<@${staff.id}>`, inline: true },
+        { name: "Pontos", value: `1/${INITIAL_SCORE}`, inline: true },
+        { name: "Mensagem no privado", value: dmSent ? "✅ Enviada" : "❌ DM fechada", inline: true }
+      )
+      .setTimestamp()
+  );
+
+  await message.reply(
+    `✅ Segunda chance concedida a <@${targetId}> (1/${INITIAL_SCORE} ponto).\n` +
+      (character
+        ? `• Cargos de cidadão: ${rolesOk ? "reaplicados ✅" : "⚠️ falhou, aplique manualmente"}\n• Apelido: ${nicknameOk ? "restaurado ✅" : "⚠️ não consegui alterar"}\n`
+        : "• ⚠️ Não há ficha salva: dei só o cargo de Cidadão, defina os outros cargos manualmente.\n") +
+      `• Mensagem no privado: ${dmSent ? "enviada ✅" : "⚠️ DM fechada"}`
+  );
+}
+
+// Quem passa 30 dias sem advertência volta a ter 100 pontos (roda de hora em hora)
+async function restoreExpiredScores(clientInstance: Client): Promise<void> {
+  const guild = clientInstance.guilds.cache.first();
+  for (const record of getAllRecords()) {
+    if (typeof record.score !== "number" || record.score >= INITIAL_SCORE) continue;
+    if (record.status) continue; // expulso/banido não recupera sozinho
+
+    const secondChance = record.secondChance as { since: string } | undefined;
+    const reference = Math.max(
+      Date.parse(String(record.lastWarningAt ?? "")) || 0,
+      secondChance ? Date.parse(secondChance.since) || 0 : 0
+    );
+    if (!reference || Date.now() - reference < WARNING_EXPIRY_MS) continue;
+
+    const updated: UserRecord = structuredClone(record);
+    updated.score = INITIAL_SCORE;
+    delete updated.secondChance;
+    try {
+      await saveRecord(updated);
+    } catch (error) {
+      console.error(`Erro ao restaurar pontos de ${record.userId}:`, error);
+      continue;
+    }
+
+    const user = await clientInstance.users.fetch(record.userId).catch(() => null);
+    if (user) {
+      await sendDm(
+        user,
+        new EmbedBuilder()
+          .setColor(0x22c55e)
+          .setTitle("✅ Pontos restaurados")
+          .setDescription(
+            `Você ficou 30 dias sem advertências em **${guild?.name ?? "RC Brasil"}**. ` +
+              `Seus pontos voltaram para **${INITIAL_SCORE}/${INITIAL_SCORE}**.`
+          )
+          .setTimestamp()
+      );
+    }
+    if (guild) {
+      await sendLogEmbed(
+        guild,
+        new EmbedBuilder()
+          .setColor(0x22c55e)
+          .setTitle("✅ Pontos restaurados")
+          .setDescription(`<@${record.userId}> ficou 30 dias sem advertências e voltou a ${INITIAL_SCORE}/${INITIAL_SCORE}.`)
+          .setTimestamp()
+      );
+    }
+  }
+}
+
+function parseDuration(text: string): number | null {
+  const match = /^(\d{1,3})(m|h|d)$/i.exec(text);
+  if (!match) return null;
+  const unit = match[2].toLowerCase() === "m" ? 60_000 : match[2].toLowerCase() === "h" ? 3_600_000 : DAY_MS;
+  const ms = Number(match[1]) * unit;
+  return ms > 0 && ms <= MAX_TIMEOUT_MS ? ms : null;
+}
+
+function formatDuration(ms: number): string {
+  if (ms % DAY_MS === 0) return `${ms / DAY_MS} dia(s)`;
+  if (ms % 3_600_000 === 0) return `${ms / 3_600_000} hora(s)`;
+  return `${ms / 60_000} minuto(s)`;
+}
+
+// !timeout @usuario <tempo: 30m | 2h | 1d> "motivo"   e   !untimeout @usuario
+async function handleTimeout(message: Message, command: "timeout" | "untimeout", args: string[]): Promise<void> {
+  const guild = message.guild!;
+  const executor = message.member!;
+  const channel = message.channel as TextChannel;
+  const tempReply = async (text: string) => {
+    const reply = await channel.send(text);
+    setTimeout(() => reply.delete().catch(() => null), 6000);
+  };
+
+  if (!isStaffMember(executor)) {
+    await tempReply("❗ Apenas a staff pode usar este comando.");
+    return;
+  }
+
+  const idMatch = /^<@!?(\d{17,20})>$|^(\d{17,20})$/.exec(args[0] ?? "");
+  const targetId = idMatch?.[1] ?? idMatch?.[2];
+  const target = targetId ? await guild.members.fetch(targetId).catch(() => null) : null;
+
+  if (command === "untimeout") {
+    if (!target) {
+      await tempReply("❗ Uso correto: `!untimeout @usuario` (o usuário precisa estar no servidor).");
+      return;
+    }
+    if (!target.isCommunicationDisabled()) {
+      await tempReply("ℹ️ Esse usuário não está em timeout.");
+      return;
+    }
+    await target.timeout(null, `Timeout removido por ${message.author.tag}`).catch(() => null);
+    await message.reply(`✅ Timeout de <@${target.id}> removido.`);
+    return;
+  }
+
+  const duration = args[1] ? parseDuration(args[1]) : null;
+  const reason = args.slice(2).join(" ").replace(/^["“”']+|["“”']+$/g, "").trim();
+  if (!target || !duration || !reason) {
+    await tempReply('❗ Uso correto: `!timeout @usuario 30m "motivo"` (tempo: `30m`, `2h` ou `1d`, no máximo 28 dias).');
+    return;
+  }
+  if (reason.length > 500) {
+    await tempReply("❗ O motivo pode ter no máximo 500 caracteres.");
+    return;
+  }
+  const blocked = punishBlockReason(guild, executor, target);
+  if (blocked) {
+    await tempReply(`❗ ${blocked}`);
+    return;
+  }
+  if (!target.moderatable) {
+    await tempReply("❗ Eu não consigo aplicar timeout nesse usuário (o cargo dele é maior que o meu).");
+    return;
+  }
+
+  try {
+    await target.timeout(duration, `${reason} | por ${message.author.tag}`.slice(0, 500));
+  } catch (error) {
+    console.error("Erro ao aplicar timeout:", error);
+    await tempReply("❌ Não foi possível aplicar o timeout.");
+    return;
+  }
+
+  const dmSent = await sendDm(
+    target.user,
+    new EmbedBuilder()
+      .setColor(0xdc2626)
+      .setTitle("🔇 Você recebeu um timeout")
+      .setDescription(`Você não poderá interagir em **${guild.name}** por **${formatDuration(duration)}**.`)
+      .addFields({ name: "Motivo", value: reason })
+      .setTimestamp()
+  );
+  await sendLogEmbed(
+    guild,
+    new EmbedBuilder()
+      .setColor(0xdc2626)
+      .setTitle("🔇 Timeout (!timeout)")
+      .addFields(
+        { name: "Usuário", value: `<@${target.id}> (${target.user.tag})`, inline: true },
+        { name: "Moderador", value: `<@${message.author.id}>`, inline: true },
+        { name: "Duração", value: formatDuration(duration), inline: true },
+        { name: "Motivo", value: reason },
+        { name: "Mensagem no privado", value: dmSent ? "✅ Enviada" : "❌ DM fechada", inline: true }
+      )
+      .setTimestamp()
+  );
+  await message.reply(
+    `✅ <@${target.id}> está em timeout por ${formatDuration(duration)}. Motivo: ${reason}` +
+      (dmSent ? "" : "\n⚠️ Não consegui avisar o usuário no privado (DM fechada).")
+  );
+}
+
+// Mensagens fixas do canal "Sistema de Punições"
+function buildPunishmentsEmbeds(): EmbedBuilder[] {
+  const intro = new EmbedBuilder()
+    .setColor(0xf59e0b)
+    .setTitle("SISTEMA DE PUNIÇÕES")
+    .setDescription(
+      "**Cidadãos,**\n" +
+        "O novo Sistema de Punições do RC Brasil foi implementado. A partir de agora, todas as infrações serão tratadas com categorias, níveis de gravidade e penalidades progressivas.\n\n" +
+        "**COMO FUNCIONA?**\n" +
+        "O sistema é dividido em 3 categorias de infração. Cada categoria tem 3 níveis de aviso antes das penalidades severas. Após o terceiro aviso em qualquer categoria, medidas rigorosas são aplicadas."
+    );
+
+  const categories = new EmbedBuilder()
+    .setColor(0xf59e0b)
+    .setTitle("CATEGORIAS")
+    .addFields(
+      {
+        name: "CATEGORIA 1 - ÉTICA E RESPEITO",
+        value:
+          "Falta de respeito, ofensas, provocações, discussões que saem do RP e viram briga pessoal, desrespeito à Staff.\n\n" +
+          "• **1º Aviso:** -5 pontos de score + Advertência verbal via bot no privado\n" +
+          "• **2º Aviso:** -10 pontos de score + registro no histórico\n" +
+          "• **3º Aviso:** Proibido de interagir em canais públicos por 24h + -30 pontos de score",
+      },
+      {
+        name: "CATEGORIA 2 - QUEBRA DE REGRAS DO SERVIDOR",
+        value:
+          "Uso de bugs, burla de sistemas, compartilhamento de conta, alt account, spam, divulgação de outros servidores.\n\n" +
+          "• **1º Aviso:** Advertência verbal + -10 pontos de score\n" +
+          "• **2º Aviso:** -25 pontos de score\n" +
+          "• **3º Aviso:** -50 pontos de score",
+      },
+      {
+        name: "CATEGORIA 3 - GRAVÍSSIMA",
+        value:
+          "Racismo, homofobia, transfobia, apologia a crimes reais, ameaças reais, tentativa de derrubar o servidor, assédio sexual comprovado.\n\n" +
+          "• **Punição única:** Ban permanente.",
+      }
+    );
+
+  const changes = new EmbedBuilder()
+    .setColor(0xf59e0b)
+    .setTitle("O QUE MAIS MUDA")
+    .setDescription(
+      "• Score do cidadão é impactado diretamente pelas punições.\n" +
+        "• Notificações automáticas via bot no privado do jogador a cada punição aplicada.\n" +
+        "• Histórico completo de cada cidadão acessível pela Staff.\n" +
+        "• Avisos expiram após 30 dias sem reincidência.\n\n" +
+        "As denúncias já existentes serão analisadas e efetuadas em breve. Tudo será passado conforme as novas diretrizes, sem exceções.\n\n" +
+        "Atenciosamente,\n**Equipe RC Brasil**"
+    );
+
+  return [intro, categories, changes];
+}
+
+function embedSignature(e: {
+  title?: string | null;
+  description?: string | null;
+  fields?: { name: string; value: string }[] | null;
+}): string {
+  return JSON.stringify([
+    e.title ?? null,
+    e.description ?? null,
+    (e.fields ?? []).map((f) => [f.name, f.value]),
+  ]);
+}
+
+async function ensurePunishmentsMessages(clientInstance: Client): Promise<void> {
+  try {
+    const channel = await clientInstance.channels.fetch(PUNISHMENTS_CHANNEL_ID);
+    if (!channel || channel.type !== ChannelType.GuildText) {
+      console.error("Canal de punições inválido ou não encontrado:", PUNISHMENTS_CHANNEL_ID);
+      return;
+    }
+    const textChannel = channel as TextChannel;
+    const expected = buildPunishmentsEmbeds();
+    const fetched = await textChannel.messages.fetch({ limit: 50 });
+    const botMessages = Array.from(fetched.values())
+      .filter((m) => m.author.id === clientInstance.user?.id)
+      .reverse();
+
+    const upToDate =
+      botMessages.length === expected.length &&
+      expected.every(
+        (e, i) =>
+          botMessages[i].embeds[0] &&
+          embedSignature(botMessages[i].embeds[0]) === embedSignature(e.data as never)
+      );
+    if (upToDate) {
+      console.log("Mensagens do canal de punições já estão atualizadas.");
+      return;
+    }
+
+    for (const msg of botMessages) await msg.delete().catch(() => null);
+    for (const embed of expected) await textChannel.send({ embeds: [embed] });
+    console.log("Mensagens do canal de punições enviadas.");
+  } catch (error) {
+    console.error("Erro ao configurar o canal de punições:", error);
+  }
+}
+
 // Idade atual do personagem: a data do jogo avança com a data real (ano + 6)
 function ageFromBirth(birth: string): number | null {
   const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(birth);
@@ -2802,6 +3183,16 @@ async function handleCommands(message: Message): Promise<void> {
 
   if (command === "comandos") {
     await message.reply({ embeds: [buildCommandsEmbed()] });
+    return;
+  }
+
+  if (command === "sc") {
+    await handleSecondChance(message, args);
+    return;
+  }
+
+  if (command === "timeout" || command === "untimeout") {
+    await handleTimeout(message, command, args);
     return;
   }
 
@@ -3075,6 +3466,12 @@ client.once(Events.ClientReady, async (readyClient) => {
   await ensureTicketPanelMessage(readyClient);
   await ensureVerificationMessage(readyClient);
   setInterval(() => ensureVerificationMessage(readyClient), 60 * 60 * 1000);
+  await ensurePunishmentsMessages(readyClient);
+  await restoreExpiredScores(readyClient).catch((e) => console.error("Erro ao restaurar pontos:", e));
+  setInterval(
+    () => restoreExpiredScores(readyClient).catch((e) => console.error("Erro ao restaurar pontos:", e)),
+    60 * 60 * 1000
+  );
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
