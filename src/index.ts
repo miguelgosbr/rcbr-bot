@@ -256,6 +256,11 @@ const COMMAND_LIST: { usage: string; description: string; staffOnly?: boolean }[
     description: "Bane o usuário (aceita ID de quem já saiu), avisa no privado e registra no canal de logs.",
     staffOnly: true,
   },
+  {
+    usage: "!dbstatus",
+    description: "Mostra se o banco de dados está conectado e quantos registros ele tem.",
+    staffOnly: true,
+  },
 ];
 
 function buildCommandsEmbed(): EmbedBuilder {
@@ -274,6 +279,131 @@ function buildCommandsEmbed(): EmbedBuilder {
     embed.addFields({ name: "🛡️ Comandos da Staff", value: staffCmds.join("\n\n") });
   }
   return embed;
+}
+
+// ---------------------------------------------------------------------------
+// Banco de dados: um canal privado do Discord, uma mensagem por usuário (JSON).
+// Os dados são carregados na memória ao ligar e cada alteração edita a mensagem.
+// ---------------------------------------------------------------------------
+const DB_CHANNEL_ID = env.DB_CHANNEL_ID || "1582202282072608860";
+const DB_MESSAGE_LIMIT = 1900; // limite do Discord é 2000 caracteres por mensagem
+const DB_HEARTBEAT_ID = "__heartbeat__";
+
+interface UserRecord {
+  userId: string;
+  [key: string]: unknown;
+}
+
+const dbRecords = new Map<string, UserRecord>();
+const dbMessageIds = new Map<string, string>();
+let dbChannel: TextChannel | null = null;
+let dbQueue: Promise<unknown> = Promise.resolve();
+
+function encodeRecord(record: UserRecord): string {
+  return "```json\n" + JSON.stringify(record) + "\n```";
+}
+
+function decodeRecord(content: string): UserRecord | null {
+  const match = /^```json\n([\s\S]*)\n```$/.exec(content);
+  if (!match) return null;
+  try {
+    const parsed = JSON.parse(match[1]) as UserRecord;
+    return parsed && typeof parsed.userId === "string" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+// Fila: garante que gravações simultâneas não se atropelem
+function enqueueDb<T>(task: () => Promise<T>): Promise<T> {
+  const run = dbQueue.then(task, task);
+  dbQueue = run.catch(() => undefined);
+  return run;
+}
+
+function getRecord(userId: string): UserRecord | undefined {
+  return dbRecords.get(userId);
+}
+
+function getAllRecords(): UserRecord[] {
+  return Array.from(dbRecords.values()).filter((r) => r.userId !== DB_HEARTBEAT_ID);
+}
+
+function saveRecord(record: UserRecord): Promise<void> {
+  return enqueueDb(async () => {
+    if (!dbChannel) throw new Error("Banco de dados indisponível.");
+
+    let content = encodeRecord(record);
+    // Se estourar o limite, descarta as entradas mais antigas do histórico
+    while (
+      content.length > DB_MESSAGE_LIMIT &&
+      Array.isArray(record.history) &&
+      record.history.length > 0
+    ) {
+      record.history.shift();
+      content = encodeRecord(record);
+    }
+    if (content.length > DB_MESSAGE_LIMIT) {
+      throw new Error(`Registro de ${record.userId} grande demais para o banco.`);
+    }
+
+    const existingId = dbMessageIds.get(record.userId);
+    if (existingId) {
+      try {
+        await dbChannel.messages.edit(existingId, { content });
+        dbRecords.set(record.userId, record);
+        return;
+      } catch (error) {
+        // 10008 = mensagem apagada: recria. Qualquer outro erro é repassado.
+        if ((error as { code?: number }).code !== 10008) throw error;
+      }
+    }
+
+    const sent = await dbChannel.send({ content });
+    dbMessageIds.set(record.userId, sent.id);
+    dbRecords.set(record.userId, record);
+  });
+}
+
+function deleteRecord(userId: string): Promise<void> {
+  return enqueueDb(async () => {
+    if (!dbChannel) throw new Error("Banco de dados indisponível.");
+    const messageId = dbMessageIds.get(userId);
+    if (messageId) await dbChannel.messages.delete(messageId).catch(() => null);
+    dbMessageIds.delete(userId);
+    dbRecords.delete(userId);
+  });
+}
+
+async function initDatabase(clientInstance: Client): Promise<void> {
+  try {
+    const channel = await clientInstance.channels.fetch(DB_CHANNEL_ID);
+    if (!channel || channel.type !== ChannelType.GuildText) {
+      console.error("Canal do banco de dados inválido ou não encontrado:", DB_CHANNEL_ID);
+      return;
+    }
+    dbChannel = channel as TextChannel;
+
+    const messages = (await fetchMessagesPaginated(dbChannel, 20000)).reverse();
+    for (const msg of messages) {
+      if (msg.author.id !== clientInstance.user?.id) continue;
+      const record = decodeRecord(msg.content);
+      if (!record) continue;
+      dbRecords.set(record.userId, record); // as mais novas vencem em caso de duplicata
+      dbMessageIds.set(record.userId, msg.id);
+    }
+
+    // Heartbeat: prova que a gravação funciona e que os dados sobrevivem a reinícios
+    const heartbeat = dbRecords.get(DB_HEARTBEAT_ID) ?? { userId: DB_HEARTBEAT_ID };
+    heartbeat.bootCount = Number(heartbeat.bootCount ?? 0) + 1;
+    heartbeat.lastBoot = new Date().toISOString();
+    await saveRecord(heartbeat);
+
+    console.log(`Banco de dados carregado: ${getAllRecords().length} registro(s).`);
+  } catch (error) {
+    dbChannel = null;
+    console.error("Erro ao carregar o banco de dados:", error);
+  }
 }
 
 const registerMessageMap = new Map<string, RegisterMessageConfig>();
@@ -941,6 +1071,26 @@ async function handleCommands(message: Message): Promise<void> {
     return;
   }
 
+  if (command === "dbstatus") {
+    if (!isStaffMember(message.member)) {
+      const reply = await (message.channel as TextChannel).send(
+        "❗ Apenas a staff pode usar este comando."
+      );
+      setTimeout(() => reply.delete().catch(() => null), 4000);
+      return;
+    }
+    const heartbeat = getRecord(DB_HEARTBEAT_ID);
+    await message.reply(
+      dbChannel
+        ? `🗄️ Banco de dados **conectado**.\n` +
+            `• Registros: **${getAllRecords().length}**\n` +
+            `• Inicializações do bot registradas: **${heartbeat?.bootCount ?? "?"}**\n` +
+            `• Última inicialização: ${heartbeat?.lastBoot ?? "?"}`
+        : "❌ Banco de dados **indisponível**. Veja os logs do Render."
+    );
+    return;
+  }
+
   if (command === "add" || command === "testemunha") {
     if (!message.channel.isThread()) return;
 
@@ -1037,6 +1187,14 @@ async function handleCommands(message: Message): Promise<void> {
       ? (mentionedChannel as TextChannel)
       : currentChannel;
 
+    if (targetChannel.id === DB_CHANNEL_ID) {
+      const reply = await currentChannel.send(
+        "❗ Este canal guarda os dados do bot e não pode ser limpo."
+      );
+      setTimeout(() => reply.delete().catch(() => null), 4000);
+      return;
+    }
+
     if (!message.member.permissionsIn(targetChannel).has(PermissionFlagsBits.ManageMessages)) {
       const reply = await currentChannel.send(
         `❗ Você não tem permissão de **Gerenciar Mensagens** em <#${targetChannel.id}>.`
@@ -1128,6 +1286,7 @@ async function handleCommands(message: Message): Promise<void> {
 client.once(Events.ClientReady, async (readyClient) => {
   console.log(`RCBR Bot online como ${readyClient.user.tag}`);
 
+  await initDatabase(readyClient);
   await ensureRegisterMessages(readyClient);
   await ensureRulesMessages(readyClient);
   await ensureTicketPanelMessage(readyClient);
