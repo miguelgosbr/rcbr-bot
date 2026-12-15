@@ -246,6 +246,16 @@ const COMMAND_LIST: { usage: string; description: string; staffOnly?: boolean }[
     description: "Apaga mensagens em massa, com filtro opcional por usuário e canal. Também funciona com `!limpar`.",
     staffOnly: true,
   },
+  {
+    usage: '!kick @usuario "motivo"',
+    description: "Expulsa o usuário do servidor, avisa no privado e registra no canal de logs.",
+    staffOnly: true,
+  },
+  {
+    usage: '!ban @usuario "motivo"',
+    description: "Bane o usuário (aceita ID de quem já saiu), avisa no privado e registra no canal de logs.",
+    staffOnly: true,
+  },
 ];
 
 function buildCommandsEmbed(): EmbedBuilder {
@@ -751,6 +761,168 @@ async function resolveFullReaction(
   };
 }
 
+function isStaffMember(member: GuildMember): boolean {
+  return (
+    (Boolean(TICKET_STAFF_ROLE_ID) && member.roles.cache.has(TICKET_STAFF_ROLE_ID)) ||
+    member.permissions.has(PermissionFlagsBits.Administrator)
+  );
+}
+
+async function sendModLog(
+  guild: Guild,
+  params: {
+    action: "kick" | "ban";
+    target: User;
+    executor: User;
+    reason: string;
+    dmSent: boolean;
+  }
+): Promise<void> {
+  if (!TICKET_LOGS_CHANNEL_ID) return;
+  try {
+    const logChannel = await guild.channels.fetch(TICKET_LOGS_CHANNEL_ID).catch(() => null);
+    if (!logChannel || !logChannel.isTextBased()) return;
+
+    const embed = new EmbedBuilder()
+      .setColor(0xdc2626)
+      .setTitle(params.action === "kick" ? "👢 Expulsão (!kick)" : "🔨 Banimento (!ban)")
+      .addFields(
+        {
+          name: "Usuário",
+          value: `<@${params.target.id}> (${params.target.tag})`,
+          inline: true,
+        },
+        { name: "Moderador", value: `<@${params.executor.id}>`, inline: true },
+        { name: "Motivo", value: params.reason },
+        {
+          name: "Mensagem no privado",
+          value: params.dmSent ? "✅ Enviada" : "❌ Não foi possível enviar (DM fechada)",
+          inline: true,
+        }
+      )
+      .setTimestamp();
+
+    await (logChannel as TextChannel).send({ embeds: [embed] });
+  } catch (error) {
+    console.error("Erro ao enviar log de moderação:", error);
+  }
+}
+
+async function handleKickBan(
+  message: Message,
+  action: "kick" | "ban",
+  args: string[]
+): Promise<void> {
+  const guild = message.guild!;
+  const executor = message.member!;
+  const channel = message.channel as TextChannel;
+
+  const tempReply = async (text: string) => {
+    const reply = await channel.send(text);
+    setTimeout(() => reply.delete().catch(() => null), 6000);
+  };
+
+  if (!isStaffMember(executor)) {
+    await tempReply("❗ Apenas a staff pode usar este comando.");
+    return;
+  }
+
+  const idMatch = /^<@!?(\d{17,20})>$|^(\d{17,20})$/.exec(args[0] ?? "");
+  const targetId = idMatch?.[1] ?? idMatch?.[2];
+  const reason = args
+    .slice(1)
+    .join(" ")
+    .replace(/^["“”']+|["“”']+$/g, "")
+    .trim();
+
+  if (!targetId || !reason) {
+    await tempReply(`❗ Uso correto: \`!${action} @usuario "motivo"\``);
+    return;
+  }
+  if (reason.length > 500) {
+    await tempReply("❗ O motivo pode ter no máximo 500 caracteres.");
+    return;
+  }
+  if (targetId === message.author.id) {
+    await tempReply("❗ Você não pode usar este comando em si mesmo.");
+    return;
+  }
+  if (targetId === client.user?.id || targetId === guild.ownerId) {
+    await tempReply("❗ Não é possível aplicar isso a este usuário.");
+    return;
+  }
+
+  const targetMember = await guild.members.fetch(targetId).catch(() => null);
+  if (action === "kick" && !targetMember) {
+    await tempReply("❗ Este usuário não está no servidor.");
+    return;
+  }
+
+  if (targetMember) {
+    const higherOrEqual =
+      targetMember.roles.highest.position >= executor.roles.highest.position &&
+      guild.ownerId !== executor.id;
+    if (higherOrEqual) {
+      await tempReply("❗ Você não pode punir alguém com cargo igual ou superior ao seu.");
+      return;
+    }
+    const allowed = action === "kick" ? targetMember.kickable : targetMember.bannable;
+    if (!allowed) {
+      await tempReply("❗ Eu não consigo punir este usuário (o cargo dele é maior que o meu).");
+      return;
+    }
+  }
+
+  const targetUser =
+    targetMember?.user ?? (await client.users.fetch(targetId).catch(() => null));
+  if (!targetUser) {
+    await tempReply("❗ Usuário não encontrado.");
+    return;
+  }
+
+  // O aviso no privado vai ANTES da punição: depois que a pessoa sai, o bot pode não conseguir mais enviar.
+  const dmEmbed = new EmbedBuilder()
+    .setColor(0xdc2626)
+    .setTitle(action === "kick" ? "👢 Você foi expulso(a)" : "🔨 Você foi banido(a)")
+    .setDescription(
+      `Você foi ${action === "kick" ? "expulso(a) de" : "banido(a) de"} **${guild.name}**.`
+    )
+    .addFields({ name: "Motivo", value: reason })
+    .setFooter({ text: guild.name })
+    .setTimestamp();
+
+  const dmSent = await targetUser
+    .send({ embeds: [dmEmbed] })
+    .then(() => true)
+    .catch(() => false);
+
+  const auditReason = `${reason} | por ${message.author.tag}`.slice(0, 500);
+  try {
+    if (action === "kick") {
+      await targetMember!.kick(auditReason);
+    } else {
+      await guild.members.ban(targetId, { reason: auditReason });
+    }
+  } catch (error) {
+    console.error(`Erro ao executar !${action}:`, error);
+    await tempReply(`❌ Não foi possível ${action === "kick" ? "expulsar" : "banir"} este usuário.`);
+    return;
+  }
+
+  await sendModLog(guild, {
+    action,
+    target: targetUser,
+    executor: message.author,
+    reason,
+    dmSent,
+  });
+
+  await message.reply(
+    `✅ <@${targetUser.id}> foi ${action === "kick" ? "expulso(a)" : "banido(a)"}. Motivo: ${reason}` +
+      (dmSent ? "" : "\n⚠️ Não consegui avisar o usuário no privado (DM fechada).")
+  );
+}
+
 async function handleCommands(message: Message): Promise<void> {
   if (!message.guild || !message.member) return;
   if (!message.content.startsWith(PREFIX)) return;
@@ -761,6 +933,11 @@ async function handleCommands(message: Message): Promise<void> {
 
   if (command === "comandos") {
     await message.reply({ embeds: [buildCommandsEmbed()] });
+    return;
+  }
+
+  if (command === "kick" || command === "ban") {
+    await handleKickBan(message, command, args);
     return;
   }
 
@@ -826,9 +1003,9 @@ async function handleCommands(message: Message): Promise<void> {
   if (command === "clear" || command === "limpar") {
     const currentChannel = message.channel as TextChannel;
 
-    if (!message.member.permissions.has(PermissionFlagsBits.ManageMessages)) {
+    if (!isStaffMember(message.member)) {
       const reply = await currentChannel.send(
-        "❗ Você precisa da permissão **Gerenciar Mensagens** para usar este comando."
+        "❗ Apenas a staff pode usar este comando."
       );
       setTimeout(() => reply.delete().catch(() => null), 4000);
       return;
