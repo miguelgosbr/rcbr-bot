@@ -234,6 +234,38 @@ const REGISTER_MESSAGES: RegisterMessageConfig[] = [
   },
 ];
 
+// Lista exibida pelo !comandos — ao criar um comando novo, adicione uma linha aqui
+const COMMAND_LIST: { usage: string; description: string; staffOnly?: boolean }[] = [
+  { usage: "!comandos", description: "Mostra esta lista de comandos." },
+  {
+    usage: "!add @usuario",
+    description: "Dentro de um ticket, adiciona uma testemunha (até 5). Também funciona com `!testemunha`.",
+  },
+  {
+    usage: "!clear <1-100> [@usuario] [#canal]",
+    description: "Apaga mensagens em massa, com filtro opcional por usuário e canal. Também funciona com `!limpar`.",
+    staffOnly: true,
+  },
+];
+
+function buildCommandsEmbed(): EmbedBuilder {
+  const format = (c: (typeof COMMAND_LIST)[number]) =>
+    `**\`${c.usage}\`**\n${c.description}`;
+  const publicCmds = COMMAND_LIST.filter((c) => !c.staffOnly).map(format);
+  const staffCmds = COMMAND_LIST.filter((c) => c.staffOnly).map(format);
+
+  const embed = new EmbedBuilder()
+    .setColor(TICKET_COLOR)
+    .setTitle("📖 Comandos do RC Brasil Bot")
+    .setDescription(publicCmds.join("\n\n"))
+    .setFooter({ text: "RC Brasil RP" });
+
+  if (staffCmds.length > 0) {
+    embed.addFields({ name: "🛡️ Comandos da Staff", value: staffCmds.join("\n\n") });
+  }
+  return embed;
+}
+
 const registerMessageMap = new Map<string, RegisterMessageConfig>();
 const ticketSessions = new Map<string, TicketSession>();
 
@@ -726,6 +758,11 @@ async function handleCommands(message: Message): Promise<void> {
   const args = message.content.slice(PREFIX.length).trim().split(/\s+/);
   const command = args.shift()?.toLowerCase();
   if (!command) return;
+
+  if (command === "comandos") {
+    await message.reply({ embeds: [buildCommandsEmbed()] });
+    return;
+  }
 
   if (command === "add" || command === "testemunha") {
     if (!message.channel.isThread()) return;
