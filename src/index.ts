@@ -141,6 +141,15 @@ interface TicketSession {
 const COMMAND_LIST: { usage: string; description: string; staffOnly?: boolean }[] = [
   { usage: "!comandos", description: "Mostra esta lista de comandos." },
   {
+    usage: "!perfil",
+    description: "Mostra o perfil do seu personagem: nome, nascimento, idade, nacionalidade e pontos.",
+  },
+  {
+    usage: "!perfil @usuario",
+    description: "Mostra o perfil de outro cidadão.",
+    staffOnly: true,
+  },
+  {
     usage: "!add @usuario",
     description: "Dentro de um ticket, adiciona uma testemunha (até 5). Também funciona com `!testemunha`.",
   },
@@ -2018,6 +2027,68 @@ async function handleWhitelistInteraction(interaction: Interaction): Promise<voi
   }
 }
 
+// Idade atual do personagem: a data do jogo avança com a data real (ano + 6)
+function ageFromBirth(birth: string): number | null {
+  const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(birth);
+  if (!match) return null;
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  const year = Number(match[3]);
+  const today = getGameToday();
+  const hadBirthday = month < today.month || (month === today.month && day <= today.day);
+  return today.year - year - (hadBirthday ? 0 : 1);
+}
+
+async function handleProfile(message: Message, args: string[]): Promise<void> {
+  const idMatch = /^<@!?(\d{17,20})>$|^(\d{17,20})$/.exec(args[0] ?? "");
+  if (args[0] && !idMatch) {
+    await message.reply("❗ Uso correto: `!perfil` ou `!perfil @usuario` (staff).");
+    return;
+  }
+  const targetId = idMatch?.[1] ?? idMatch?.[2] ?? message.author.id;
+  const isSelf = targetId === message.author.id;
+
+  if (!isSelf && !isStaffMember(message.member!)) {
+    await message.reply("❗ Apenas a staff pode ver o perfil de outros cidadãos.");
+    return;
+  }
+
+  const record = getRecord(targetId);
+  const character = record?.character as
+    | { name: string; birth: string; nationality: string }
+    | undefined;
+  if (!character) {
+    await message.reply(
+      isSelf
+        ? "ℹ️ Você ainda não tem um personagem aprovado. Crie o seu no canal de verificação."
+        : "ℹ️ Esse usuário não tem um personagem aprovado."
+    );
+    return;
+  }
+
+  const score = typeof record?.score === "number" ? record.score : INITIAL_SCORE;
+  const filled = Math.max(0, Math.min(10, Math.round((score / INITIAL_SCORE) * 10)));
+  const bar = "▰".repeat(filled) + "▱".repeat(10 - filled);
+  const color = score >= 70 ? 0x22c55e : score >= 40 ? 0xf59e0b : 0xdc2626;
+  const age = ageFromBirth(character.birth);
+  const user = await client.users.fetch(targetId).catch(() => null);
+
+  const embed = new EmbedBuilder()
+    .setColor(color)
+    .setTitle(`📇 Perfil de ${character.name}`)
+    .addFields(
+      { name: "Nome completo", value: character.name, inline: true },
+      { name: "Nascimento", value: character.birth, inline: true },
+      { name: "Idade", value: age === null ? "-" : `${age} anos`, inline: true },
+      { name: "Nacionalidade", value: character.nationality, inline: true },
+      { name: "Pontos", value: `**${score}/${INITIAL_SCORE}**\n${bar}`, inline: true }
+    )
+    .setFooter({ text: "RC Brasil RP" });
+  if (user) embed.setThumbnail(user.displayAvatarURL({ size: 256 }));
+
+  await message.reply({ embeds: [embed] });
+}
+
 async function handleCommands(message: Message): Promise<void> {
   if (!message.guild || !message.member) return;
   if (!message.content.startsWith(PREFIX)) return;
@@ -2028,6 +2099,11 @@ async function handleCommands(message: Message): Promise<void> {
 
   if (command === "comandos") {
     await message.reply({ embeds: [buildCommandsEmbed()] });
+    return;
+  }
+
+  if (command === "perfil") {
+    await handleProfile(message, args);
     return;
   }
 
