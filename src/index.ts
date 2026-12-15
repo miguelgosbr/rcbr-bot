@@ -1708,6 +1708,9 @@ async function markFichaMessage(
     const base = msg.embeds[0];
     if (!base) return;
     const embed = EmbedBuilder.from(base).setColor(color).setFooter({ text: footer });
+    // Mantém a foto dentro do embed: sem isso o Discord mostra o anexo também fora dele
+    const photo = msg.attachments.first();
+    if (photo) embed.setImage(`attachment://${photo.name}`);
     await msg.edit({ embeds: [embed], components: [] });
   } catch (error) {
     console.error("Erro ao atualizar a mensagem da ficha:", error);
