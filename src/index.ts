@@ -3499,6 +3499,71 @@ async function handleCommands(message: Message): Promise<void> {
   }
 }
 
+const ROBLOX_CHANNEL_ID = env.ROBLOX_CHANNEL_ID || "1582503046665994421";
+const ROBLOX_SERVER_URL =
+  env.ROBLOX_SERVER_URL ||
+  "https://www.roblox.com/share?code=669e5ed19b12b645b8d2ff7c42b39e72&type=Server";
+
+function buildRobloxMessage(guild: Guild): {
+  embeds: EmbedBuilder[];
+  components: ActionRowBuilder<ButtonBuilder>[];
+} {
+  const guildIcon = guild.iconURL({ size: 128 });
+  const embed = new EmbedBuilder()
+    .setColor(TICKET_COLOR)
+    .setAuthor({
+      name: "RC BRASIL RP · SERVIDOR PRIVADO",
+      ...(guildIcon ? { iconURL: guildIcon } : {}),
+    })
+    .setTitle("🎮 Entre na cidade")
+    .setDescription(
+      "O RC Brasil Roleplay acontece em um **servidor privado do Roblox**. Para entrar:\n\n" +
+        "> **1.** Faça sua ficha e seja aprovado na whitelist em " +
+        `<#${VERIFICATION_CHANNEL_ID}>\n` +
+        "> **2.** Clique no botão abaixo para abrir o servidor no Roblox\n" +
+        "> **3.** Entre no jogo e comece sua vida na cidade\n\n" +
+        "🔒 *O link é exclusivo da comunidade. Não compartilhe com quem não faz parte do servidor.*"
+    )
+    .setFooter({ text: "RC Brasil RP · Bom jogo!" });
+
+  const button = new ButtonBuilder()
+    .setLabel("Entrar no servidor")
+    .setEmoji("🎮")
+    .setStyle(ButtonStyle.Link)
+    .setURL(ROBLOX_SERVER_URL);
+
+  return {
+    embeds: [embed],
+    components: [new ActionRowBuilder<ButtonBuilder>().addComponents(button)],
+  };
+}
+
+async function ensureRobloxMessage(clientInstance: Client): Promise<void> {
+  try {
+    const channel = await clientInstance.channels.fetch(ROBLOX_CHANNEL_ID);
+    if (!channel || channel.type !== ChannelType.GuildText) {
+      console.error("Canal do servidor privado inválido:", ROBLOX_CHANNEL_ID);
+      return;
+    }
+    const textChannel = channel as TextChannel;
+    const payload = buildRobloxMessage(textChannel.guild);
+    const recent = await textChannel.messages.fetch({ limit: 20 });
+    const existing = recent.find(
+      (m) => m.author.id === clientInstance.user?.id && m.embeds[0]?.title === "🎮 Entre na cidade"
+    );
+
+    if (!existing) {
+      await textChannel.send(payload);
+      console.log("Mensagem do servidor privado enviada.");
+    } else if (existing.embeds[0]?.description !== payload.embeds[0].data.description) {
+      await existing.edit(payload);
+      console.log("Mensagem do servidor privado atualizada.");
+    }
+  } catch (error) {
+    console.error("Erro ao configurar a mensagem do servidor privado:", error);
+  }
+}
+
 client.once(Events.ClientReady, async (readyClient) => {
   console.log(`RCBR Bot online como ${readyClient.user.tag}`);
 
@@ -3508,6 +3573,7 @@ client.once(Events.ClientReady, async (readyClient) => {
   await ensureVerificationMessage(readyClient);
   setInterval(() => ensureVerificationMessage(readyClient), 60 * 60 * 1000);
   await ensurePunishmentsMessages(readyClient);
+  await ensureRobloxMessage(readyClient);
   await restoreExpiredScores(readyClient).catch((e) => console.error("Erro ao restaurar pontos:", e));
   setInterval(
     () => restoreExpiredScores(readyClient).catch((e) => console.error("Erro ao restaurar pontos:", e)),
