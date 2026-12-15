@@ -249,7 +249,8 @@ function parseTicketName(
 }
 
 async function getTicketSession(
-  thread: AnyThreadChannel
+  thread: AnyThreadChannel,
+  ignoreIds: string[] = []
 ): Promise<TicketSession | undefined> {
   const cached = ticketSessions.get(thread.id);
   if (cached) return cached;
@@ -260,7 +261,8 @@ async function getTicketSession(
   const witnessIds: string[] = [];
   const members = await thread.members.fetch().catch(() => null);
   for (const id of members?.keys() ?? []) {
-    if (id === parsed.ownerId || id === client.user?.id) continue;
+    // ignoreIds: quem acabou de ser mencionado (o Discord já o coloca na thread sozinho)
+    if (id === parsed.ownerId || id === client.user?.id || ignoreIds.includes(id)) continue;
     const gm =
       thread.guild.members.cache.get(id) ??
       (await thread.guild.members.fetch(id).catch(() => null));
@@ -728,7 +730,9 @@ async function handleCommands(message: Message): Promise<void> {
   if (command === "add" || command === "testemunha") {
     if (!message.channel.isThread()) return;
 
-    const session = await getTicketSession(message.channel);
+    const session = await getTicketSession(message.channel, [
+      ...message.mentions.users.keys(),
+    ]);
     const isStaff =
       (TICKET_STAFF_ROLE_ID && message.member.roles.cache.has(TICKET_STAFF_ROLE_ID)) ||
       message.member.permissions.has(PermissionFlagsBits.ManageThreads);
