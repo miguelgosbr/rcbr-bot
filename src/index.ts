@@ -19,10 +19,7 @@ import {
   Guild,
   GuildMember,
   Message,
-  MessageReaction,
   PartialGuildMember,
-  PartialMessageReaction,
-  PartialUser,
   Partials,
   PermissionFlagsBits,
   PrivateThreadChannel,
@@ -78,12 +75,10 @@ const PREFIX = "!";
 const MAX_CLEAR_AMOUNT = 100;
 const WELCOME_COLOR = 0x22c55e;
 const LEAVE_COLOR = 0x15803d;
-const REGISTER_COLOR = 0x22c55e;
 const RULES_COLOR = 0x22c55e;
 const TICKET_COLOR = 0x22c55e;
 
 // IDs configuráveis via .env (os valores após || são o fallback)
-const REGISTER_CHANNEL_ID = env.REGISTER_CHANNEL_ID || "1580716660216561744";
 const UNKNOWN_ROLE_ID = env.UNKNOWN_ROLE_ID || "1580724932260798567";
 const CITIZEN_ROLE_ID = env.CITIZEN_ROLE_ID || "1580715504606117889";
 
@@ -107,6 +102,9 @@ const RULES_BANNER_URL =
   "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/Regras.jpeg";
 const TICKET_BANNER_URL =
   "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/Ticket.jpeg";
+
+const DIVIDER_BAR_URL =
+  "https://raw.githubusercontent.com/miguelgosbr/rcbr-bot/main/assets/BarraVerde.png";
 
 const RULES_BLOCK_1_TITLE = "REGRAS GERAIS DO SERVIDOR";
 const RULES_BLOCK_1_DESCRIPTION =
@@ -132,112 +130,12 @@ const RULES_BLOCK_2_DESCRIPTION =
   "006. Roubar ou sequestrar deve possuir contexto e interpretação.\n\n" +
   "007. É proibido abusar de animações para quebrar RP.";
 
-interface RoleOption {
-  emoji: string;
-  roleId: string;
-  description?: string;
-}
-
-interface RegisterMessageConfig {
-  key: "notice" | "gender" | "age" | "nationality" | "access";
-  title: string;
-  description: string;
-  exclusive?: boolean;
-  thumbnailUrl?: string;
-  bannerUrl?: string;
-  options: RoleOption[];
-}
-
 interface TicketSession {
   ownerId: string;
   type: "denuncia" | "suporte";
   witnessIds: string[];
   createdAt: number;
 }
-
-const REGISTER_MESSAGES: RegisterMessageConfig[] = [
-  {
-    key: "notice",
-    title: "📋 Aviso Importante • Registro de RP",
-    description:
-      "Todos os cargos deste canal devem ser escolhidos de acordo com o **seu personagem no jogo (RP)**, e **não** com os dados da sua vida real.\n\n" +
-      "Siga a ordem das mensagens abaixo para configurar o seu personagem e liberar o acesso ao servidor.",
-    exclusive: false,
-    thumbnailUrl: undefined,
-    bannerUrl: undefined,
-    options: [],
-  },
-  {
-    key: "gender",
-    title: "⚧️ Qual é o gênero do seu personagem?",
-    description:
-      "Reaja com o emoji correspondente ao gênero do seu personagem (apenas uma opção por vez):\n\n" +
-      `♀️ • <@&1580717574327636058>\n` +
-      `♂️ • <@&1580718016621183208>`,
-    exclusive: true,
-    thumbnailUrl: undefined,
-    bannerUrl: undefined,
-    options: [
-      { emoji: "♀️", roleId: "1580717574327636058" },
-      { emoji: "♂️", roleId: "1580718016621183208" },
-    ],
-  },
-  {
-    key: "age",
-    title: "🎂 Qual é a idade do seu personagem?",
-    description:
-      "Reaja com a faixa etária do seu personagem no RP (apenas uma opção por vez):\n\n" +
-      `🍼 • <@&1580718272234520756> — 0 a 11 anos e 11 meses.\n` +
-      `🕹️ • <@&1580718365880877179> — 12 a 17 anos.\n` +
-      `🍺 • <@&1580718572139978792> — 18 a 49 anos.`,
-    exclusive: true,
-    thumbnailUrl: undefined,
-    bannerUrl: undefined,
-    options: [
-      {
-        emoji: "🍼",
-        roleId: "1580718272234520756",
-        description: "0 a 11 anos e 11 meses.",
-      },
-      {
-        emoji: "🕹️",
-        roleId: "1580718365880877179",
-        description: "12 a 17 anos.",
-      },
-      {
-        emoji: "🍺",
-        roleId: "1580718572139978792",
-        description: "18 a 49 anos.",
-      },
-    ],
-  },
-  {
-    key: "nationality",
-    title: "🌍 Qual é a nacionalidade do seu personagem?",
-    description:
-      "Reaja com a bandeira correspondente à nacionalidade do seu personagem (apenas uma opção por vez):\n\n" +
-      `🇵🇹 • <@&1580719444332650528>\n` +
-      `🇧🇷 • <@&1580719598221795409>`,
-    exclusive: true,
-    thumbnailUrl: undefined,
-    bannerUrl: undefined,
-    options: [
-      { emoji: "🇵🇹", roleId: "1580719444332650528" },
-      { emoji: "🇧🇷", roleId: "1580719598221795409" },
-    ],
-  },
-  {
-    key: "access",
-    title: "🔓 Liberação de Acesso ao Servidor",
-    description:
-      "Clique na reação abaixo para liberar o seu acesso ao servidor:\n\n" +
-      `✅ • <@&${CITIZEN_ROLE_ID}>`,
-    exclusive: false,
-    thumbnailUrl: undefined,
-    bannerUrl: undefined,
-    options: [{ emoji: "✅", roleId: CITIZEN_ROLE_ID }],
-  },
-];
 
 // Lista exibida pelo !comandos — ao criar um comando novo, adicione uma linha aqui
 const COMMAND_LIST: { usage: string; description: string; staffOnly?: boolean }[] = [
@@ -416,7 +314,6 @@ async function initDatabase(clientInstance: Client): Promise<void> {
   }
 }
 
-const registerMessageMap = new Map<string, RegisterMessageConfig>();
 const ticketSessions = new Map<string, TicketSession>();
 
 // Nome da thread: "<tipo>-<username>-<ownerId>" — permite recuperar o dono após restart
@@ -720,40 +617,30 @@ async function generateTicketTranscript(
   });
 }
 
-function buildRegisterEmbed(config: RegisterMessageConfig, guildName: string): EmbedBuilder {
-  const embed = new EmbedBuilder()
-    .setColor(REGISTER_COLOR)
-    .setTitle(config.title)
-    .setDescription(config.description)
-    .setFooter({ text: `${guildName} • Registro de Personagem` });
-
-  if (config.thumbnailUrl) {
-    embed.setThumbnail(config.thumbnailUrl);
-  }
-
-  if (config.bannerUrl) {
-    embed.setImage(config.bannerUrl);
-  }
-
-  return embed;
-}
-
 function buildRulesEmbeds(): EmbedBuilder[] {
   const bannerEmbed = new EmbedBuilder()
     .setColor(RULES_COLOR)
     .setImage(RULES_BANNER_URL);
+
+  const dividerEmbed1 = new EmbedBuilder()
+    .setColor(RULES_COLOR)
+    .setImage(DIVIDER_BAR_URL);
 
   const block1Embed = new EmbedBuilder()
     .setColor(RULES_COLOR)
     .setTitle(RULES_BLOCK_1_TITLE)
     .setDescription(RULES_BLOCK_1_DESCRIPTION);
 
+  const dividerEmbed2 = new EmbedBuilder()
+    .setColor(RULES_COLOR)
+    .setImage(DIVIDER_BAR_URL);
+
   const block2Embed = new EmbedBuilder()
     .setColor(RULES_COLOR)
     .setTitle(RULES_BLOCK_2_TITLE)
     .setDescription(RULES_BLOCK_2_DESCRIPTION);
 
-  return [bannerEmbed, block1Embed, block2Embed];
+  return [bannerEmbed, dividerEmbed1, block1Embed, dividerEmbed2, block2Embed];
 }
 
 async function ensureRulesMessages(clientInstance: Client): Promise<void> {
@@ -806,99 +693,6 @@ async function ensureRulesMessages(clientInstance: Client): Promise<void> {
   } catch (error) {
     console.error("Erro ao configurar mensagens de regras:", error);
   }
-}
-
-async function ensureRegisterMessages(clientInstance: Client): Promise<void> {
-  try {
-    const channel = await clientInstance.channels.fetch(REGISTER_CHANNEL_ID);
-    if (!channel || !channel.isTextBased()) {
-      console.error("Canal de registro inválido ou não encontrado:", REGISTER_CHANNEL_ID);
-      return;
-    }
-
-    const textChannel = channel as TextChannel;
-    const fetchedMessages = await textChannel.messages.fetch({ limit: 50 });
-    const botMessages = Array.from(fetchedMessages.values())
-      .filter((msg) => msg.author.id === clientInstance.user?.id)
-      .reverse();
-
-    registerMessageMap.clear();
-
-    const hasExactSequence =
-      botMessages.length === REGISTER_MESSAGES.length &&
-      REGISTER_MESSAGES.every((cfg, index) => {
-        const existingTitle = botMessages[index]?.embeds[0]?.title;
-        return existingTitle === cfg.title;
-      });
-
-    if (hasExactSequence) {
-      for (let i = 0; i < REGISTER_MESSAGES.length; i++) {
-        const msg = botMessages[i];
-        const cfg = REGISTER_MESSAGES[i];
-        registerMessageMap.set(msg.id, cfg);
-
-        for (const opt of cfg.options) {
-          const alreadyReacted = msg.reactions.cache.some(
-            (r) => r.emoji.name === opt.emoji && r.me
-          );
-          if (!alreadyReacted) {
-            await msg.react(opt.emoji);
-          }
-        }
-      }
-      console.log("Mensagens de registro já existentes vinculadas com sucesso.");
-      return;
-    }
-
-    if (botMessages.length > 0) {
-      for (const msg of botMessages) {
-        await msg.delete().catch(() => null);
-      }
-    }
-
-    for (const cfg of REGISTER_MESSAGES) {
-      const embed = buildRegisterEmbed(cfg, textChannel.guild.name);
-      const sentMessage = await textChannel.send({ embeds: [embed] });
-      registerMessageMap.set(sentMessage.id, cfg);
-
-      for (const opt of cfg.options) {
-        await sentMessage.react(opt.emoji);
-      }
-    }
-
-    console.log("Sequência de 5 mensagens de registro enviada com sucesso.");
-  } catch (error) {
-    console.error("Erro ao configurar mensagens de registro:", error);
-  }
-}
-
-async function resolveFullReaction(
-  reaction: MessageReaction | PartialMessageReaction,
-  user: User | PartialUser
-): Promise<{
-  message: Message;
-  fullUser: User;
-  guild: Guild;
-  member: GuildMember;
-} | null> {
-  if (user.bot) return null;
-
-  const message = reaction.message.partial
-    ? await reaction.message.fetch()
-    : reaction.message;
-
-  if (!message.guild) return null;
-
-  const fullUser = user.partial ? await user.fetch() : user;
-  const member = await message.guild.members.fetch(fullUser.id).catch(() => null);
-  if (!member) return null;
-
-  return {
-    message,
-    fullUser,
-    guild: message.guild,
-    member,
-  };
 }
 
 function isStaffMember(member: GuildMember): boolean {
@@ -1132,6 +926,11 @@ interface Application {
   social: string;
   submittedAt: string;
   whitelistMessageId?: string;
+  approvedBy?: string;
+  approvedAt?: string;
+  refusedBy?: string;
+  refusedAt?: string;
+  refusedReason?: string;
 }
 
 const fichaDrafts = new Map<string, FichaDraft>();
@@ -1507,6 +1306,7 @@ async function collectPhotoAndSubmit(
     const sent = await (whitelist as TextChannel).send({
       embeds: [buildFichaEmbed(application, userId, imageName)],
       files: [new AttachmentBuilder(buffer, { name: imageName })],
+      components: [buildWhitelistButtons(userId)],
     });
     application.whitelistMessageId = sent.id;
 
@@ -1780,6 +1580,441 @@ async function handleVerificationInteraction(interaction: Interaction): Promise<
   }
 }
 
+// ---------------------------------------------------------------------------
+// Whitelist: a staff aprova (definindo os cargos) ou recusa a ficha
+// ---------------------------------------------------------------------------
+const GENDER_ROLES = [
+  { value: "masculino", label: "Masculino", roleId: "1580718016621183208" },
+  { value: "feminino", label: "Feminino", roleId: "1580717574327636058" },
+];
+const AGE_ROLES = [
+  { value: "crianca", label: "Criança (0 a 11 anos)", roleId: "1580718272234520756" },
+  { value: "adolescente", label: "Adolescente (12 a 17 anos)", roleId: "1580718365880877179" },
+  { value: "adulto", label: "Adulto (18 a 49 anos)", roleId: "1580718572139978792" },
+];
+const NATIONALITY_ROLES = [
+  { value: "brasil", label: "Brasil", roleId: "1580719598221795409" },
+  { value: "portugal", label: "Portugal", roleId: "1580719444332650528" },
+];
+const INITIAL_SCORE = 100;
+
+interface ApprovalState {
+  gender?: string;
+  age?: string;
+  nationality?: string;
+  whitelistMessageId?: string;
+}
+const approvalStates = new Map<string, ApprovalState>(); // chave: "<staffId>:<usuarioId>"
+
+// Sugestão pela idade do personagem (a faixa "18 a 49" também cobre 50+, que não tem cargo próprio)
+function suggestAgeRole(age: number): string {
+  if (age < 12) return "crianca";
+  if (age < 18) return "adolescente";
+  return "adulto";
+}
+
+function buildWhitelistButtons(userId: string): ActionRowBuilder<ButtonBuilder> {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`rcbr_wl_approve:${userId}`)
+      .setLabel("Aprovar e definir cargos")
+      .setEmoji("✅")
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId(`rcbr_wl_refuse:${userId}`)
+      .setLabel("Recusar")
+      .setEmoji("❌")
+      .setStyle(ButtonStyle.Danger)
+  );
+}
+
+function getPendingApplication(
+  userId: string
+): { record: UserRecord; application: Application } | null {
+  const record = getRecord(userId);
+  const application = record?.application as Application | undefined;
+  if (!record || !application || application.status !== "pending") return null;
+  return { record, application };
+}
+
+function buildApprovalPanel(
+  userId: string,
+  state: ApprovalState
+): { content: string; components: ActionRowBuilder<StringSelectMenuBuilder | ButtonBuilder>[] } {
+  const makeSelect = (
+    id: string,
+    placeholder: string,
+    options: { value: string; label: string }[],
+    selected?: string
+  ) =>
+    new StringSelectMenuBuilder()
+      .setCustomId(`${id}:${userId}`)
+      .setPlaceholder(placeholder)
+      .addOptions(
+        options.map((o) => ({ label: o.label, value: o.value, default: o.value === selected }))
+      );
+
+  const row = (c: StringSelectMenuBuilder | ButtonBuilder) =>
+    new ActionRowBuilder<StringSelectMenuBuilder | ButtonBuilder>().addComponents(c);
+
+  return {
+    content:
+      `**Aprovar ficha de <@${userId}>**\n` +
+      "Confira os cargos (gênero e idade já vêm sugeridos pela ficha), escolha a **nacionalidade** e confirme.",
+    components: [
+      row(makeSelect("rcbr_wl_gender", "Gênero", GENDER_ROLES, state.gender)),
+      row(makeSelect("rcbr_wl_age", "Faixa de idade", AGE_ROLES, state.age)),
+      row(makeSelect("rcbr_wl_nationality", "Nacionalidade", NATIONALITY_ROLES, state.nationality)),
+      row(
+        new ButtonBuilder()
+          .setCustomId(`rcbr_wl_confirm:${userId}`)
+          .setLabel("Confirmar aprovação")
+          .setStyle(ButtonStyle.Success)
+      ),
+    ],
+  };
+}
+
+async function sendDm(user: User, embed: EmbedBuilder): Promise<boolean> {
+  return user
+    .send({ embeds: [embed] })
+    .then(() => true)
+    .catch(() => false);
+}
+
+async function sendLogEmbed(guild: Guild, embed: EmbedBuilder): Promise<void> {
+  if (!TICKET_LOGS_CHANNEL_ID) return;
+  try {
+    const logChannel = await guild.channels.fetch(TICKET_LOGS_CHANNEL_ID).catch(() => null);
+    if (!logChannel || !logChannel.isTextBased()) return;
+    await (logChannel as TextChannel).send({ embeds: [embed] });
+  } catch (error) {
+    console.error("Erro ao enviar log:", error);
+  }
+}
+
+// Atualiza a mensagem da ficha no canal da whitelist (cor, rodapé e remove os botões)
+async function markFichaMessage(
+  guild: Guild,
+  messageId: string | undefined,
+  color: number,
+  footer: string
+): Promise<void> {
+  if (!messageId) return;
+  try {
+    const channel = await guild.channels.fetch(WHITELIST_CHANNEL_ID).catch(() => null);
+    if (!channel || !channel.isTextBased()) return;
+    const msg = await (channel as TextChannel).messages.fetch(messageId);
+    const base = msg.embeds[0];
+    if (!base) return;
+    const embed = EmbedBuilder.from(base).setColor(color).setFooter({ text: footer });
+    await msg.edit({ embeds: [embed], components: [] });
+  } catch (error) {
+    console.error("Erro ao atualizar a mensagem da ficha:", error);
+  }
+}
+
+async function handleWhitelistInteraction(interaction: Interaction): Promise<void> {
+  const customId =
+    interaction.isButton() || interaction.isStringSelectMenu() || interaction.isModalSubmit()
+      ? interaction.customId
+      : "";
+  if (!customId.startsWith("rcbr_wl_")) return;
+  if (!interaction.guild || !interaction.member || !interaction.isRepliable()) return;
+
+  const guild = interaction.guild;
+  const staff = interaction.member as GuildMember;
+  const [action, targetId] = customId.split(":");
+  const stateKey = `${staff.id}:${targetId}`;
+
+  try {
+    if (!isStaffMember(staff)) {
+      await interaction.reply({ content: "❗ Apenas a staff pode analisar fichas.", ephemeral: true });
+      return;
+    }
+
+    // ----- Botão "Aprovar": abre o painel de cargos -----
+    if (interaction.isButton() && action === "rcbr_wl_approve") {
+      const pending = getPendingApplication(targetId);
+      if (!pending) {
+        await interaction.reply({ content: "ℹ️ Esta ficha já foi analisada.", ephemeral: true });
+        return;
+      }
+      const state: ApprovalState = {
+        gender: pending.application.gender,
+        age: suggestAgeRole(pending.application.age),
+        whitelistMessageId: interaction.message.id,
+      };
+      approvalStates.set(stateKey, state);
+      await interaction.reply({ ...buildApprovalPanel(targetId, state), ephemeral: true });
+      return;
+    }
+
+    // ----- Menus de cargo -----
+    if (
+      interaction.isStringSelectMenu() &&
+      (action === "rcbr_wl_gender" || action === "rcbr_wl_age" || action === "rcbr_wl_nationality")
+    ) {
+      const state = approvalStates.get(stateKey);
+      if (!state) {
+        await interaction.reply({
+          content: "⌛ Sessão expirada. Clique em **Aprovar** de novo na ficha.",
+          ephemeral: true,
+        });
+        return;
+      }
+      const value = interaction.values[0];
+      if (action === "rcbr_wl_gender") state.gender = value;
+      else if (action === "rcbr_wl_age") state.age = value;
+      else state.nationality = value;
+      await interaction.deferUpdate();
+      return;
+    }
+
+    // ----- Confirmar aprovação -----
+    if (interaction.isButton() && action === "rcbr_wl_confirm") {
+      const state = approvalStates.get(stateKey);
+      if (!state) {
+        await interaction.reply({
+          content: "⌛ Sessão expirada. Clique em **Aprovar** de novo na ficha.",
+          ephemeral: true,
+        });
+        return;
+      }
+      if (!state.gender || !state.age || !state.nationality) {
+        await interaction.reply({
+          content: "❗ Escolha **gênero, faixa de idade e nacionalidade** antes de confirmar.",
+          ephemeral: true,
+        });
+        return;
+      }
+      const pending = getPendingApplication(targetId);
+      if (!pending) {
+        await interaction.reply({ content: "ℹ️ Esta ficha já foi analisada.", ephemeral: true });
+        return;
+      }
+      const target = await guild.members.fetch(targetId).catch(() => null);
+      if (!target) {
+        await interaction.reply({
+          content: "❗ Este usuário não está mais no servidor. Recuse a ficha ou apague com `!resetficha`.",
+          ephemeral: true,
+        });
+        return;
+      }
+
+      await interaction.deferUpdate();
+
+      const genderRole = GENDER_ROLES.find((r) => r.value === state.gender)!;
+      const ageRole = AGE_ROLES.find((r) => r.value === state.age)!;
+      const nationalityRole = NATIONALITY_ROLES.find((r) => r.value === state.nationality)!;
+      const addIds = [genderRole.roleId, ageRole.roleId, nationalityRole.roleId, CITIZEN_ROLE_ID];
+
+      // remove cargos de gênero/idade/nacionalidade que sobraram e o cargo de Desconhecido
+      const removeIds = [...GENDER_ROLES, ...AGE_ROLES, ...NATIONALITY_ROLES]
+        .map((r) => r.roleId)
+        .filter((id) => !addIds.includes(id) && target.roles.cache.has(id));
+      if (target.roles.cache.has(UNKNOWN_ROLE_ID)) removeIds.push(UNKNOWN_ROLE_ID);
+
+      try {
+        await target.roles.add(addIds, `Ficha aprovada por ${staff.user.tag}`);
+        if (removeIds.length > 0) {
+          await target.roles.remove(removeIds, `Ficha aprovada por ${staff.user.tag}`);
+        }
+      } catch (error) {
+        console.error("Erro ao aplicar cargos da aprovação:", error);
+        await interaction.editReply({
+          content: "❌ Não consegui aplicar os cargos. Verifique se o cargo do bot está acima dos cargos de cidadania. A ficha continua pendente.",
+          components: [],
+        });
+        return;
+      }
+
+      const { record, application } = pending;
+      const nicknameOk = await target
+        .setNickname(application.name.slice(0, 32), "Ficha de cidadania aprovada")
+        .then(() => true)
+        .catch(() => false);
+
+      application.status = "approved";
+      application.approvedBy = staff.id;
+      application.approvedAt = new Date().toISOString();
+      record.application = application;
+      record.character = {
+        name: application.name,
+        origin: application.origin,
+        gender: application.gender,
+        social: application.social,
+        family: application.family,
+        birth: application.birth,
+        nationality: nationalityRole.label,
+      };
+      if (typeof record.score !== "number") record.score = INITIAL_SCORE;
+
+      try {
+        await saveRecord(record);
+      } catch (error) {
+        console.error("Erro ao salvar aprovação:", error);
+        await interaction.editReply({
+          content: "⚠️ Os cargos foram aplicados, mas **não consegui salvar no banco**. Clique em Aprovar de novo na ficha para tentar outra vez.",
+          components: [],
+        });
+        application.status = "pending";
+        return;
+      }
+
+      const dmSent = await sendDm(
+        target.user,
+        new EmbedBuilder()
+          .setColor(0x22c55e)
+          .setTitle("✅ Whitelist aprovada!")
+          .setDescription(
+            `Parabéns, **${application.name}**! Sua ficha foi aprovada pela staff de **${guild.name}**.\n` +
+              "Você já pode jogar com a galera do RP. Bom jogo!"
+          )
+          .setTimestamp()
+      );
+
+      await markFichaMessage(
+        guild,
+        state.whitelistMessageId ?? application.whitelistMessageId,
+        0x22c55e,
+        `✅ Aprovada por ${staff.user.tag}`
+      );
+
+      await sendLogEmbed(
+        guild,
+        new EmbedBuilder()
+          .setColor(0x22c55e)
+          .setTitle("✅ Ficha aprovada")
+          .addFields(
+            { name: "Usuário", value: `<@${targetId}>`, inline: true },
+            { name: "Personagem", value: application.name, inline: true },
+            { name: "Aprovada por", value: `<@${staff.id}>`, inline: true }
+          )
+          .setTimestamp()
+      );
+
+      approvalStates.delete(stateKey);
+      await interaction.editReply({
+        content:
+          `✅ <@${targetId}> aprovado como **${application.name}**.\n` +
+          `• Cargos aplicados e Desconhecido removido\n` +
+          `• Apelido: ${nicknameOk ? "alterado ✅" : "⚠️ não consegui alterar (cargo acima do bot ou dono do servidor)"}\n` +
+          `• Mensagem no privado: ${dmSent ? "enviada ✅" : "⚠️ DM fechada"}`,
+        components: [],
+      });
+      return;
+    }
+
+    // ----- Botão "Recusar": pede o motivo -----
+    if (interaction.isButton() && action === "rcbr_wl_refuse") {
+      if (!getPendingApplication(targetId)) {
+        await interaction.reply({ content: "ℹ️ Esta ficha já foi analisada.", ephemeral: true });
+        return;
+      }
+      const reason = new TextInputBuilder()
+        .setCustomId("reason")
+        .setLabel("Motivo da recusa")
+        .setStyle(TextInputStyle.Paragraph)
+        .setMinLength(5)
+        .setMaxLength(300)
+        .setRequired(true);
+      await interaction.showModal(
+        new ModalBuilder()
+          .setCustomId(`rcbr_wl_refuse_modal:${targetId}`)
+          .setTitle("Recusar ficha")
+          .addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(reason))
+      );
+      return;
+    }
+
+    // ----- Motivo da recusa enviado -----
+    if (interaction.isModalSubmit() && action === "rcbr_wl_refuse_modal") {
+      const pending = getPendingApplication(targetId);
+      if (!pending) {
+        await interaction.reply({ content: "ℹ️ Esta ficha já foi analisada.", ephemeral: true });
+        return;
+      }
+      const reason = interaction.fields.getTextInputValue("reason").trim();
+      const { record, application } = pending;
+
+      application.status = "refused";
+      application.refusedBy = staff.id;
+      application.refusedAt = new Date().toISOString();
+      application.refusedReason = reason;
+      record.application = application;
+
+      try {
+        await saveRecord(record);
+      } catch (error) {
+        console.error("Erro ao salvar recusa:", error);
+        application.status = "pending";
+        await interaction.reply({
+          content: "❌ Não consegui salvar no banco. Tente de novo.",
+          ephemeral: true,
+        });
+        return;
+      }
+
+      const targetUser = await client.users.fetch(targetId).catch(() => null);
+      const dmSent = targetUser
+        ? await sendDm(
+            targetUser,
+            new EmbedBuilder()
+              .setColor(0xdc2626)
+              .setTitle("❌ Ficha recusada")
+              .setDescription(
+                `Sua ficha de cidadania em **${guild.name}** foi recusada pela staff.\n\n` +
+                  `**Motivo:** ${reason}\n\n` +
+                  "Você pode corrigir e preencher uma nova ficha no canal de verificação."
+              )
+              .setTimestamp()
+          )
+        : false;
+
+      await markFichaMessage(
+        guild,
+        application.whitelistMessageId,
+        0xdc2626,
+        `❌ Recusada por ${staff.user.tag}: ${reason}`.slice(0, 2048)
+      );
+
+      await sendLogEmbed(
+        guild,
+        new EmbedBuilder()
+          .setColor(0xdc2626)
+          .setTitle("❌ Ficha recusada")
+          .addFields(
+            { name: "Usuário", value: `<@${targetId}>`, inline: true },
+            { name: "Personagem", value: application.name, inline: true },
+            { name: "Recusada por", value: `<@${staff.id}>`, inline: true },
+            { name: "Motivo", value: reason }
+          )
+          .setTimestamp()
+      );
+
+      await interaction.reply({
+        content:
+          `❌ Ficha de <@${targetId}> recusada.\n` +
+          `• Mensagem no privado: ${dmSent ? "enviada ✅" : "⚠️ DM fechada"}`,
+        ephemeral: true,
+      });
+      return;
+    }
+  } catch (error) {
+    console.error("Erro na análise de ficha:", error);
+    if (interaction.replied || interaction.deferred) {
+      await interaction
+        .followUp({ content: "❌ Ocorreu um erro. Tente novamente.", ephemeral: true })
+        .catch(() => null);
+    } else {
+      await interaction
+        .reply({ content: "❌ Ocorreu um erro. Tente novamente.", ephemeral: true })
+        .catch(() => null);
+    }
+  }
+}
+
 async function handleCommands(message: Message): Promise<void> {
   if (!message.guild || !message.member) return;
   if (!message.content.startsWith(PREFIX)) return;
@@ -2039,7 +2274,6 @@ client.once(Events.ClientReady, async (readyClient) => {
   console.log(`RCBR Bot online como ${readyClient.user.tag}`);
 
   await initDatabase(readyClient);
-  await ensureRegisterMessages(readyClient);
   await ensureRulesMessages(readyClient);
   await ensureTicketPanelMessage(readyClient);
   await ensureVerificationMessage(readyClient);
@@ -2216,81 +2450,6 @@ client.on(Events.MessageCreate, async (message) => {
   await handleCommands(message);
 });
 
-client.on(Events.MessageReactionAdd, async (reaction, user) => {
-  try {
-    const resolved = await resolveFullReaction(reaction, user);
-    if (!resolved) return;
-
-    const { message, fullUser, member } = resolved;
-    const config = registerMessageMap.get(message.id);
-    if (!config || config.options.length === 0) return;
-
-    const emojiName = reaction.emoji.name;
-    const selectedOption = config.options.find((opt) => opt.emoji === emojiName);
-
-    if (!selectedOption) {
-      await reaction.users.remove(fullUser.id).catch(() => null);
-      return;
-    }
-
-    if (config.exclusive) {
-      for (const opt of config.options) {
-        if (opt.roleId !== selectedOption.roleId) {
-          if (member.roles.cache.has(opt.roleId)) {
-            await member.roles.remove(opt.roleId).catch((err) =>
-              console.error(`Erro ao remover cargo ${opt.roleId}:`, err)
-            );
-          }
-
-          const otherReaction = message.reactions.cache.find(
-            (r) => r.emoji.name === opt.emoji
-          );
-          if (otherReaction) {
-            await otherReaction.users.remove(fullUser.id).catch(() => null);
-          }
-        }
-      }
-    }
-
-    if (!member.roles.cache.has(selectedOption.roleId)) {
-      await member.roles.add(selectedOption.roleId).catch((err) =>
-        console.error(`Erro ao adicionar cargo ${selectedOption.roleId}:`, err)
-      );
-    }
-
-    if (config.key === "access" && member.roles.cache.has(UNKNOWN_ROLE_ID)) {
-      await member.roles.remove(UNKNOWN_ROLE_ID).catch((err) =>
-        console.error(`Erro ao remover cargo Desconhecido (${UNKNOWN_ROLE_ID}):`, err)
-      );
-    }
-  } catch (error) {
-    console.error("Erro no evento MessageReactionAdd:", error);
-  }
-});
-
-client.on(Events.MessageReactionRemove, async (reaction, user) => {
-  try {
-    const resolved = await resolveFullReaction(reaction, user);
-    if (!resolved) return;
-
-    const { message, member } = resolved;
-    const config = registerMessageMap.get(message.id);
-    if (!config || config.options.length === 0) return;
-
-    const emojiName = reaction.emoji.name;
-    const selectedOption = config.options.find((opt) => opt.emoji === emojiName);
-    if (!selectedOption) return;
-
-    if (member.roles.cache.has(selectedOption.roleId)) {
-      await member.roles.remove(selectedOption.roleId).catch((err) =>
-        console.error(`Erro ao remover cargo ao tirar reação (${selectedOption.roleId}):`, err)
-      );
-    }
-  } catch (error) {
-    console.error("Erro no evento MessageReactionRemove:", error);
-  }
-});
-
 client.on(Events.GuildMemberAdd, async (member: GuildMember) => {
   try {
     if (!member.user.bot && !member.roles.cache.has(UNKNOWN_ROLE_ID)) {
@@ -2315,7 +2474,7 @@ client.on(Events.GuildMemberAdd, async (member: GuildMember) => {
       .setThumbnail(avatarUrl)
       .setDescription(
         `✨ Estamos felizes por ter você aqui. Este é um espaço para conhecer novas pessoas, compartilhar experiências, participar de eventos e aproveitar tudo o que nossa comunidade tem a oferecer.\n\n` +
-          `❕ *Opa, mas antes não se esqueça de passar no canal* <#${REGISTER_CHANNEL_ID}> *para configurar seu personagem e ter acesso aos outros canais.*\n\n` +
+          `❕ *Opa, mas antes não se esqueça de passar no canal* <#${VERIFICATION_CHANNEL_ID}> *para criar seu personagem e ter acesso aos outros canais.*\n\n` +
           `🎭 *Explore a cidade: temos economia, polícia, hospital, facções, empregos e muito mais esperando por você no RP.*\n\n` +
           `🪐 **- Informações**\n` +
           `👥 *Membros na comunidade:* **${memberCount}**\n` +
@@ -2376,5 +2535,6 @@ client.on(
 );
 
 client.on(Events.InteractionCreate, handleVerificationInteraction);
+client.on(Events.InteractionCreate, handleWhitelistInteraction);
 
 client.login(DISCORD_TOKEN);
