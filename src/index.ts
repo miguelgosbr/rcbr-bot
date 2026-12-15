@@ -206,39 +206,63 @@ const COMMAND_LIST: { usage: string; description: string; staffOnly?: boolean }[
   },
 ];
 
-function buildCommandsEmbed(): EmbedBuilder {
-  const format = (c: (typeof COMMAND_LIST)[number]) =>
-    `**\`${c.usage}\`**\n${c.description}`;
-  const publicCmds = COMMAND_LIST.filter((c) => !c.staffOnly).map(format);
-  const staffCmds = COMMAND_LIST.filter((c) => c.staffOnly).map(format);
+const COMMANDS_PER_PAGE = 5;
+const HELP_BUTTON_PREFIX = "rcbr_help";
+
+// Uma página do !comandos (5 por página). Os comandos de todos vêm primeiro, depois os da staff.
+function buildHelpPage(
+  page: number,
+  ownerId: string
+): { embeds: EmbedBuilder[]; components: ActionRowBuilder<ButtonBuilder>[] } {
+  const sorted = [
+    ...COMMAND_LIST.filter((c) => !c.staffOnly),
+    ...COMMAND_LIST.filter((c) => c.staffOnly),
+  ];
+  const totalPages = Math.max(1, Math.ceil(sorted.length / COMMANDS_PER_PAGE));
+  const current = Math.min(Math.max(page, 0), totalPages - 1);
+  const slice = sorted.slice(current * COMMANDS_PER_PAGE, (current + 1) * COMMANDS_PER_PAGE);
 
   const embed = new EmbedBuilder()
     .setColor(TICKET_COLOR)
     .setTitle("📖 Comandos do RC Brasil Bot")
-    .setDescription(publicCmds.join("\n\n"))
-    .setFooter({ text: "RC Brasil RP" });
+    .setDescription(
+      slice
+        .map((c) => `${c.staffOnly ? "🛡️ " : ""}**\`${c.usage}\`**\n${c.description}`)
+        .join("\n\n")
+    )
+    .setFooter({ text: `Página ${current + 1} de ${totalPages} · 🛡️ = só para a staff` });
 
-  // O Discord limita cada campo a 1024 caracteres: divide a lista da staff em vários campos
-  const chunks: string[] = [];
-  let current = "";
-  for (const cmd of staffCmds) {
-    const next = current ? `${current}\n\n${cmd}` : cmd;
-    if (next.length > 1000 && current) {
-      chunks.push(current);
-      current = cmd;
-    } else {
-      current = next;
-    }
+  const prev = new ButtonBuilder()
+    .setCustomId(`${HELP_BUTTON_PREFIX}:${current - 1}:${ownerId}`)
+    .setLabel("Anterior")
+    .setEmoji("◀️")
+    .setStyle(ButtonStyle.Secondary)
+    .setDisabled(current === 0);
+  const next = new ButtonBuilder()
+    .setCustomId(`${HELP_BUTTON_PREFIX}:${current + 1}:${ownerId}`)
+    .setLabel("Próxima")
+    .setEmoji("▶️")
+    .setStyle(ButtonStyle.Secondary)
+    .setDisabled(current >= totalPages - 1);
+
+  return {
+    embeds: [embed],
+    components: [new ActionRowBuilder<ButtonBuilder>().addComponents(prev, next)],
+  };
+}
+
+async function handleHelpInteraction(interaction: Interaction): Promise<void> {
+  if (!interaction.isButton() || !interaction.customId.startsWith(`${HELP_BUTTON_PREFIX}:`)) return;
+  const [, pageText, ownerId] = interaction.customId.split(":");
+  if (interaction.user.id !== ownerId) {
+    await interaction
+      .reply({ content: "❗ Esse menu é de outra pessoa. Digite `!comandos` para abrir o seu.", ephemeral: true })
+      .catch(() => null);
+    return;
   }
-  if (current) chunks.push(current);
-
-  chunks.forEach((value, index) => {
-    embed.addFields({
-      name: index === 0 ? "🛡️ Comandos da Staff" : "🛡️ Comandos da Staff (continuação)",
-      value,
-    });
+  await interaction.update(buildHelpPage(Number(pageText), ownerId)).catch((error) => {
+    console.error("Erro ao trocar a página do !comandos:", error);
   });
-  return embed;
 }
 
 // ---------------------------------------------------------------------------
@@ -3199,7 +3223,7 @@ async function handleCommands(message: Message): Promise<void> {
   if (!command) return;
 
   if (command === "comandos") {
-    await message.reply({ embeds: [buildCommandsEmbed()] });
+    await message.reply(buildHelpPage(0, message.author.id));
     return;
   }
 
@@ -3753,5 +3777,6 @@ client.on(
 client.on(Events.InteractionCreate, handleVerificationInteraction);
 client.on(Events.InteractionCreate, handleWhitelistInteraction);
 client.on(Events.InteractionCreate, handleWarningInteraction);
+client.on(Events.InteractionCreate, handleHelpInteraction);
 
 client.login(DISCORD_TOKEN);
