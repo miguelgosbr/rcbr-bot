@@ -7,6 +7,7 @@ import {
   StringSelectMenuBuilder,
   TextInputBuilder,
   TextInputStyle,
+  UserSelectMenuBuilder,
   AttachmentBuilder,
   ButtonBuilder,
   ButtonStyle,
@@ -166,6 +167,16 @@ const COMMAND_LIST: { usage: string; description: string; staffOnly?: boolean }[
   {
     usage: '!ban @usuario "motivo"',
     description: "Bane o usuário (aceita ID de quem já saiu), avisa no privado e registra no canal de logs.",
+    staffOnly: true,
+  },
+  {
+    usage: "!adv",
+    description: "Abre o painel para aplicar uma advertência (usuário, categoria, descrição e provas).",
+    staffOnly: true,
+  },
+  {
+    usage: "!historico @usuario",
+    description: "Mostra os pontos, avisos ativos e o histórico de advertências de um cidadão.",
     staffOnly: true,
   },
   {
@@ -2027,6 +2038,698 @@ async function handleWhitelistInteraction(interaction: Interaction): Promise<voi
   }
 }
 
+// ---------------------------------------------------------------------------
+// Sistema de punições: advertências, pontos e sanções automáticas
+// ---------------------------------------------------------------------------
+const WARNINGS_CHANNEL_ID = env.WARNINGS_CHANNEL_ID || "1582070424332935358";
+const DAY_MS = 24 * 60 * 60 * 1000;
+const WARNING_EXPIRY_MS = 30 * DAY_MS;
+const MAX_WARNING_PHOTOS = 4;
+const ADV_DRAFT_TTL_MS = 30 * 60 * 1000;
+
+type WarningCategory = 1 | 2 | 3;
+type WarningAction = "none" | "timeout" | "kick" | "ban";
+
+const CATEGORY_INFO: Record<WarningCategory, { name: string; points: number[] }> = {
+  1: { name: "Ética e Respeito", points: [5, 10, 30] },
+  2: { name: "Quebra de Regras do Servidor", points: [10, 25, 50] },
+  3: { name: "Gravíssima", points: [] },
+};
+
+interface Strike {
+  count: number;
+  lastAt: string;
+}
+
+interface HistoryEntry {
+  at: string;
+  category: WarningCategory;
+  level: number;
+  points: number;
+  scoreAfter: number;
+  by: string;
+  description: string;
+  photos: number;
+  action: WarningAction;
+}
+
+interface WarningPlan {
+  category: WarningCategory;
+  level: number; // 1º, 2º ou 3º aviso (0 na categoria 3)
+  points: number;
+  scoreBefore: number;
+  scoreAfter: number;
+  action: WarningAction;
+  secondChanceViolation: boolean;
+  newStrikeCount: number;
+}
+
+function scoreOf(record?: UserRecord): number {
+  return typeof record?.score === "number" ? record.score : INITIAL_SCORE;
+}
+
+// Calcula o que acontece com uma nova advertência, sem alterar nada
+function planWarning(record: UserRecord | undefined, category: WarningCategory): WarningPlan {
+  const scoreBefore = scoreOf(record);
+  const secondChanceViolation = Boolean(record?.secondChance);
+
+  if (category === 3) {
+    return {
+      category,
+      level: 0,
+      points: 0,
+      scoreBefore,
+      scoreAfter: scoreBefore,
+      action: "ban",
+      secondChanceViolation,
+      newStrikeCount: 0,
+    };
+  }
+
+  const strikes = (record?.strikes ?? {}) as Record<string, Strike>;
+  const strike = strikes[String(category)];
+  const expired = !strike || Date.now() - Date.parse(strike.lastAt) > WARNING_EXPIRY_MS;
+  const previousCount = expired ? 0 : strike.count;
+  const newStrikeCount = previousCount + 1;
+  // do 3º aviso em diante a punição do 3º nível se repete
+  const level = Math.min(newStrikeCount, 3);
+  const points = CATEGORY_INFO[category].points[level - 1];
+  const scoreAfter = Math.max(0, scoreBefore - points);
+
+  let action: WarningAction = "none";
+  if (secondChanceViolation) action = "ban";
+  else if (scoreAfter <= 0) action = "kick";
+  else if (category === 1 && level >= 3) action = "timeout";
+
+  return {
+    category,
+    level,
+    points,
+    scoreBefore,
+    scoreAfter,
+    action,
+    secondChanceViolation,
+    newStrikeCount,
+  };
+}
+
+function describeAction(plan: WarningPlan): string {
+  if (plan.secondChanceViolation) return "🔨 Banimento permanente (reincidência durante a segunda chance)";
+  if (plan.action === "ban") return "🔨 Banimento permanente";
+  if (plan.action === "kick") return "👢 Expulsão automática (pontos zerados)";
+  if (plan.action === "timeout") return "🔇 Timeout de 24 horas (sem interagir nos canais)";
+  return "Apenas advertência e perda de pontos";
+}
+
+function levelLabel(plan: WarningPlan): string {
+  return plan.category === 3 ? "Punição única" : `${plan.level}º aviso`;
+}
+
+// Retorna o motivo pelo qual o executor não pode punir o alvo, ou null se pode
+function punishBlockReason(guild: Guild, executor: GuildMember, target: GuildMember): string | null {
+  if (target.id === executor.id) return "Você não pode aplicar uma advertência em si mesmo.";
+  if (target.user.bot || target.id === client.user?.id) return "Não é possível advertir um bot.";
+  if (target.id === guild.ownerId) return "Não é possível advertir o dono do servidor.";
+  if (
+    guild.ownerId !== executor.id &&
+    target.roles.highest.position >= executor.roles.highest.position
+  ) {
+    return "Você não pode advertir alguém com cargo igual ou superior ao seu.";
+  }
+  return null;
+}
+
+function actionFeasible(target: GuildMember, action: WarningAction): boolean {
+  if (action === "ban") return target.bannable;
+  if (action === "kick") return target.kickable;
+  if (action === "timeout") return target.moderatable;
+  return true;
+}
+
+async function applyWarning(params: {
+  guild: Guild;
+  target: GuildMember;
+  executor: User;
+  category: WarningCategory;
+  description: string;
+  photos: { name: string; buffer: Buffer }[];
+}): Promise<{ plan: WarningPlan; dmSent: boolean }> {
+  const { guild, target, executor, category, description, photos } = params;
+
+  // Trabalha numa cópia: a memória só muda quando a gravação no banco der certo
+  const existing = getRecord(target.id);
+  const record: UserRecord = existing ? structuredClone(existing) : { userId: target.id };
+  const plan = planWarning(record, category);
+  if (!actionFeasible(target, plan.action)) {
+    throw new Error("ACTION_NOT_FEASIBLE");
+  }
+
+  const now = new Date().toISOString();
+
+  // 1) Atualiza e salva o registro primeiro: se o banco falhar, nada é aplicado
+  record.score = plan.scoreAfter;
+  record.lastWarningAt = now;
+  if (category !== 3) {
+    const strikes = (record.strikes ?? {}) as Record<string, Strike>;
+    strikes[String(category)] = { count: plan.newStrikeCount, lastAt: now };
+    record.strikes = strikes;
+  }
+  const history = (Array.isArray(record.history) ? record.history : []) as HistoryEntry[];
+  history.push({
+    at: now,
+    category,
+    level: plan.level,
+    points: plan.points,
+    scoreAfter: plan.scoreAfter,
+    by: executor.id,
+    description,
+    photos: photos.length,
+    action: plan.action,
+  });
+  record.history = history;
+  if (plan.action === "ban") record.status = "banned";
+  else if (plan.action === "kick") record.status = "expelled";
+  if (plan.action === "ban" || plan.action === "kick") delete record.secondChance;
+  await saveRecord(record);
+
+  // 2) Mensagem no privado (antes da punição, pois depois pode não ser possível enviar)
+  const dmTitle =
+    plan.action === "ban"
+      ? "🔨 Você foi banido(a)"
+      : plan.action === "kick"
+        ? "👢 Você foi expulso(a)"
+        : "⚠️ Você recebeu uma advertência";
+  const dmEmbed = new EmbedBuilder()
+    .setColor(plan.action === "none" ? 0xf59e0b : 0xdc2626)
+    .setTitle(dmTitle)
+    .setDescription(`Servidor: **${guild.name}**`)
+    .addFields(
+      { name: "Categoria", value: `${category} — ${CATEGORY_INFO[category].name}`, inline: true },
+      { name: "Aviso", value: levelLabel(plan), inline: true },
+      { name: "Motivo", value: description },
+      { name: "Pontos perdidos", value: `-${plan.points}`, inline: true },
+      { name: "Pontos atuais", value: `${plan.scoreAfter}/${INITIAL_SCORE}`, inline: true }
+    )
+    .setTimestamp();
+  if (plan.action !== "none") dmEmbed.addFields({ name: "Punição", value: describeAction(plan) });
+  if (plan.action === "kick") {
+    dmEmbed.addFields({
+      name: "E agora?",
+      value: "Você pode voltar ao servidor e abrir um ticket para pedir uma segunda chance.",
+    });
+  }
+  const dmSent = await sendDm(target.user, dmEmbed);
+
+  // 3) Aplica a punição automática
+  const auditReason = `Advertência cat. ${category} por ${executor.tag}`.slice(0, 500);
+  let actionFailed = false;
+  try {
+    if (plan.action === "ban") await guild.members.ban(target.id, { reason: auditReason });
+    else if (plan.action === "kick") await target.kick(auditReason);
+    else if (plan.action === "timeout") await target.timeout(DAY_MS, auditReason);
+  } catch (error) {
+    actionFailed = true;
+    console.error("Erro ao aplicar a punição automática:", error);
+  }
+
+  // 4) Mensagem pública no canal de advertências
+  try {
+    const channel = await guild.channels.fetch(WARNINGS_CHANNEL_ID).catch(() => null);
+    if (channel && channel.isTextBased()) {
+      const publicEmbed = new EmbedBuilder()
+        .setColor(plan.action === "none" ? 0xf59e0b : 0xdc2626)
+        .setTitle("⚠️ Advertência aplicada")
+        .setDescription(`<@${target.id}> recebeu uma advertência.`)
+        .addFields(
+          { name: "Categoria", value: `${category} — ${CATEGORY_INFO[category].name}`, inline: true },
+          { name: "Aviso", value: levelLabel(plan), inline: true },
+          { name: "Motivo", value: description },
+          { name: "Pontos perdidos", value: `-${plan.points}`, inline: true },
+          { name: "Pontos atuais", value: `${plan.scoreAfter}/${INITIAL_SCORE}`, inline: true }
+        )
+        .setTimestamp();
+      if (plan.action !== "none") publicEmbed.addFields({ name: "Punição", value: describeAction(plan) });
+      await (channel as TextChannel).send({
+        content: `<@${target.id}>`,
+        embeds: [publicEmbed],
+      });
+    }
+  } catch (error) {
+    console.error("Erro ao postar no canal de advertências:", error);
+  }
+
+  // 5) Log da staff, com as provas anexadas
+  try {
+    const logChannel = await guild.channels.fetch(TICKET_LOGS_CHANNEL_ID).catch(() => null);
+    if (logChannel && logChannel.isTextBased()) {
+      const logEmbed = new EmbedBuilder()
+        .setColor(plan.action === "none" ? 0xf59e0b : 0xdc2626)
+        .setTitle("⚠️ Advertência registrada")
+        .addFields(
+          { name: "Usuário", value: `<@${target.id}> (${target.user.tag})`, inline: true },
+          { name: "Aplicada por", value: `<@${executor.id}>`, inline: true },
+          { name: "Categoria", value: `${category} — ${CATEGORY_INFO[category].name}`, inline: true },
+          { name: "Aviso", value: levelLabel(plan), inline: true },
+          { name: "Pontos", value: `${plan.scoreBefore} → ${plan.scoreAfter} (-${plan.points})`, inline: true },
+          {
+            name: "Punição",
+            value: describeAction(plan) + (actionFailed ? "\n⚠️ **A punição automática FALHOU. Aplique manualmente.**" : ""),
+          },
+          { name: "Motivo", value: description },
+          {
+            name: "Mensagem no privado",
+            value: dmSent ? "✅ Enviada" : "❌ DM fechada",
+            inline: true,
+          },
+          { name: "Provas", value: photos.length ? `${photos.length} anexo(s) abaixo` : "Nenhuma", inline: true }
+        )
+        .setTimestamp();
+      await (logChannel as TextChannel).send({
+        embeds: [logEmbed],
+        ...(photos.length
+          ? { files: photos.map((p) => new AttachmentBuilder(p.buffer, { name: p.name })) }
+          : {}),
+      });
+      if (plan.action === "kick") {
+        await (logChannel as TextChannel).send(
+          `🚨 <@${target.id}> **zerou os pontos** e foi expulso automaticamente.`
+        );
+      }
+    }
+  } catch (error) {
+    console.error("Erro ao registrar advertência nos logs:", error);
+  }
+
+  return { plan, dmSent };
+}
+
+interface AdvDraft {
+  createdAt: number;
+  targetId?: string;
+  category?: WarningCategory;
+  description?: string;
+}
+const advDrafts = new Map<string, AdvDraft>(); // chave: id da staff
+const advInProgress = new Set<string>();
+
+const ADV_START_BUTTON_ID = "rcbr_adv_start";
+const ADV_USER_SELECT_ID = "rcbr_adv_user";
+const ADV_CATEGORY_SELECT_ID = "rcbr_adv_cat";
+const ADV_NEXT_BUTTON_ID = "rcbr_adv_next";
+const ADV_MODAL_ID = "rcbr_adv_modal";
+const ADV_CONFIRM_BUTTON_ID = "rcbr_adv_confirm";
+const ADV_CANCEL_BUTTON_ID = "rcbr_adv_cancel";
+
+function getAdvDraft(staffId: string): AdvDraft | undefined {
+  const draft = advDrafts.get(staffId);
+  if (draft && Date.now() - draft.createdAt > ADV_DRAFT_TTL_MS) {
+    advDrafts.delete(staffId);
+    return undefined;
+  }
+  return draft;
+}
+
+function buildAdvPanel(): { embeds: EmbedBuilder[]; components: ActionRowBuilder<ButtonBuilder>[] } {
+  const embed = new EmbedBuilder()
+    .setColor(0xf59e0b)
+    .setTitle("⚠️ Aplicar advertência")
+    .setDescription(
+      "Clique no botão para abrir o formulário de advertência.\n\n" +
+        "Você vai informar: **usuário**, **categoria**, **descrição** e as **fotos** de prova (até 4).\n" +
+        "Só a staff consegue usar este botão."
+    )
+    .setFooter({ text: "RC Brasil RP · Sistema de Punições" });
+  const button = new ButtonBuilder()
+    .setCustomId(ADV_START_BUTTON_ID)
+    .setLabel("Preencher advertência")
+    .setEmoji("⚠️")
+    .setStyle(ButtonStyle.Danger);
+  return { embeds: [embed], components: [new ActionRowBuilder<ButtonBuilder>().addComponents(button)] };
+}
+
+function buildAdvStep1(draft: AdvDraft): {
+  content: string;
+  components: ActionRowBuilder<UserSelectMenuBuilder | StringSelectMenuBuilder | ButtonBuilder>[];
+} {
+  const user = new UserSelectMenuBuilder()
+    .setCustomId(ADV_USER_SELECT_ID)
+    .setPlaceholder("Usuário que levou a advertência")
+    .setMinValues(1)
+    .setMaxValues(1);
+  if (draft.targetId) user.setDefaultUsers([draft.targetId]);
+
+  const category = new StringSelectMenuBuilder()
+    .setCustomId(ADV_CATEGORY_SELECT_ID)
+    .setPlaceholder("Categoria da infração")
+    .addOptions(
+      ([1, 2, 3] as WarningCategory[]).map((c) => ({
+        label: `Categoria ${c} — ${CATEGORY_INFO[c].name}`,
+        value: String(c),
+        description:
+          c === 1
+            ? "Falta de respeito, ofensas, provocações"
+            : c === 2
+              ? "Bugs, burla de sistemas, spam, alt account"
+              : "Racismo, ameaças reais… (ban permanente)",
+        default: draft.category === c,
+      }))
+    );
+
+  const next = new ButtonBuilder()
+    .setCustomId(ADV_NEXT_BUTTON_ID)
+    .setLabel("Continuar")
+    .setStyle(ButtonStyle.Success);
+
+  const row = (c: UserSelectMenuBuilder | StringSelectMenuBuilder | ButtonBuilder) =>
+    new ActionRowBuilder<UserSelectMenuBuilder | StringSelectMenuBuilder | ButtonBuilder>().addComponents(c);
+
+  return {
+    content: "**Advertência — passo 1:** escolha o usuário e a categoria, depois clique em **Continuar**.",
+    components: [row(user), row(category), row(next)],
+  };
+}
+
+async function handleWarningInteraction(interaction: Interaction): Promise<void> {
+  const customId =
+    interaction.isButton() ||
+    interaction.isStringSelectMenu() ||
+    interaction.isUserSelectMenu() ||
+    interaction.isModalSubmit()
+      ? interaction.customId
+      : "";
+  if (!customId.startsWith("rcbr_adv_")) return;
+  if (!interaction.guild || !interaction.member || !interaction.isRepliable()) return;
+
+  const guild = interaction.guild;
+  const staff = interaction.member as GuildMember;
+  const expired = { content: "⌛ Sessão expirada. Clique em **Preencher advertência** de novo.", ephemeral: true };
+
+  try {
+    if (!isStaffMember(staff)) {
+      await interaction.reply({ content: "❗ Apenas a staff pode aplicar advertências.", ephemeral: true });
+      return;
+    }
+
+    // ----- Abrir o formulário -----
+    if (interaction.isButton() && customId === ADV_START_BUTTON_ID) {
+      if (!dbChannel) {
+        await interaction.reply({ content: "❌ Banco de dados indisponível.", ephemeral: true });
+        return;
+      }
+      const draft: AdvDraft = { createdAt: Date.now() };
+      advDrafts.set(staff.id, draft);
+      await interaction.reply({ ...buildAdvStep1(draft), ephemeral: true });
+      return;
+    }
+
+    // ----- Seleção de usuário / categoria -----
+    if (interaction.isUserSelectMenu() && customId === ADV_USER_SELECT_ID) {
+      const draft = getAdvDraft(staff.id);
+      if (!draft) return void (await interaction.reply(expired));
+      draft.targetId = interaction.values[0];
+      await interaction.deferUpdate();
+      return;
+    }
+    if (interaction.isStringSelectMenu() && customId === ADV_CATEGORY_SELECT_ID) {
+      const draft = getAdvDraft(staff.id);
+      if (!draft) return void (await interaction.reply(expired));
+      draft.category = Number(interaction.values[0]) as WarningCategory;
+      await interaction.deferUpdate();
+      return;
+    }
+
+    // ----- Continuar -> descrição -----
+    if (interaction.isButton() && customId === ADV_NEXT_BUTTON_ID) {
+      const draft = getAdvDraft(staff.id);
+      if (!draft) return void (await interaction.reply(expired));
+      if (!draft.targetId || !draft.category) {
+        await interaction.reply({ content: "❗ Escolha o **usuário** e a **categoria** primeiro.", ephemeral: true });
+        return;
+      }
+      const description = new TextInputBuilder()
+        .setCustomId("description")
+        .setLabel("Descrição da infração")
+        .setStyle(TextInputStyle.Paragraph)
+        .setMinLength(10)
+        .setMaxLength(500)
+        .setRequired(true);
+      if (draft.description) description.setValue(draft.description);
+      await interaction.showModal(
+        new ModalBuilder()
+          .setCustomId(ADV_MODAL_ID)
+          .setTitle("Descrição da advertência")
+          .addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(description))
+      );
+      return;
+    }
+
+    // ----- Descrição enviada -> revisão -----
+    if (interaction.isModalSubmit() && customId === ADV_MODAL_ID) {
+      const draft = getAdvDraft(staff.id);
+      if (!draft?.targetId || !draft.category) return void (await interaction.reply(expired));
+      draft.description = interaction.fields.getTextInputValue("description").trim();
+
+      const target = await guild.members.fetch(draft.targetId).catch(() => null);
+      if (!target) {
+        await interaction.reply({ content: "❗ Esse usuário não está no servidor.", ephemeral: true });
+        return;
+      }
+      const blocked = punishBlockReason(guild, staff, target);
+      if (blocked) {
+        await interaction.reply({ content: `❗ ${blocked}`, ephemeral: true });
+        return;
+      }
+
+      const plan = planWarning(getRecord(target.id), draft.category);
+      const embed = new EmbedBuilder()
+        .setColor(plan.action === "none" ? 0xf59e0b : 0xdc2626)
+        .setTitle("Revise antes de aplicar")
+        .addFields(
+          { name: "Usuário", value: `<@${target.id}>`, inline: true },
+          { name: "Categoria", value: `${draft.category} — ${CATEGORY_INFO[draft.category].name}`, inline: true },
+          { name: "Aviso", value: levelLabel(plan), inline: true },
+          { name: "Pontos", value: `${plan.scoreBefore} → **${plan.scoreAfter}** (-${plan.points})`, inline: true },
+          { name: "Punição automática", value: describeAction(plan) },
+          { name: "Descrição", value: draft.description }
+        )
+        .setFooter({ text: "Ao confirmar, você enviará as fotos de prova e a advertência será aplicada." });
+      const confirm = new ButtonBuilder()
+        .setCustomId(ADV_CONFIRM_BUTTON_ID)
+        .setLabel("Confirmar e enviar provas")
+        .setStyle(ButtonStyle.Danger);
+      const cancel = new ButtonBuilder()
+        .setCustomId(ADV_CANCEL_BUTTON_ID)
+        .setLabel("Cancelar")
+        .setStyle(ButtonStyle.Secondary);
+      const payload = {
+        content: "",
+        embeds: [embed],
+        components: [new ActionRowBuilder<ButtonBuilder>().addComponents(confirm, cancel)],
+      };
+      if (interaction.isFromMessage()) await interaction.update(payload);
+      else await interaction.reply({ ...payload, ephemeral: true });
+      return;
+    }
+
+    if (interaction.isButton() && customId === ADV_CANCEL_BUTTON_ID) {
+      advDrafts.delete(staff.id);
+      await interaction.update({ content: "✖️ Advertência cancelada.", embeds: [], components: [] });
+      return;
+    }
+
+    // ----- Confirmar -> thread de provas -> aplica -----
+    if (interaction.isButton() && customId === ADV_CONFIRM_BUTTON_ID) {
+      const draft = getAdvDraft(staff.id);
+      if (!draft?.targetId || !draft.category || !draft.description) {
+        return void (await interaction.reply(expired));
+      }
+      if (advInProgress.has(staff.id)) {
+        await interaction.reply({ content: "⏳ Você já tem uma advertência em andamento.", ephemeral: true });
+        return;
+      }
+      if (!interaction.channel || interaction.channel.type !== ChannelType.GuildText) {
+        await interaction.reply({ content: "❗ Use o painel em um canal de texto.", ephemeral: true });
+        return;
+      }
+
+      const target = await guild.members.fetch(draft.targetId).catch(() => null);
+      if (!target) {
+        await interaction.reply({ content: "❗ Esse usuário não está mais no servidor.", ephemeral: true });
+        return;
+      }
+      const blocked = punishBlockReason(guild, staff, target);
+      if (blocked) {
+        await interaction.reply({ content: `❗ ${blocked}`, ephemeral: true });
+        return;
+      }
+      const plan = planWarning(getRecord(target.id), draft.category);
+      if (!actionFeasible(target, plan.action)) {
+        await interaction.reply({
+          content: "❗ Não consigo aplicar a punição automática nesse usuário (o cargo dele é maior que o meu).",
+          ephemeral: true,
+        });
+        return;
+      }
+
+      advInProgress.add(staff.id);
+      await interaction.deferUpdate();
+      const channel = interaction.channel as TextChannel;
+      const category = draft.category;
+      const description = draft.description;
+
+      try {
+        const thread = await channel.threads.create({
+          name: `provas-${staff.user.username.toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 18) || "staff"}-${Date.now().toString().slice(-6)}`,
+          type: ChannelType.PrivateThread,
+          autoArchiveDuration: 60,
+          invitable: false,
+          reason: `Provas de advertência por ${staff.user.tag}`,
+        });
+        await thread.members.add(staff.id);
+        await interaction
+          .editReply({
+            content: `📸 Envie as provas aqui: <#${thread.id}> (5 minutos).`,
+            embeds: [],
+            components: [],
+          })
+          .catch(() => null);
+        await thread.send({
+          content: `<@${staff.id}>`,
+          embeds: [
+            new EmbedBuilder()
+              .setColor(0xf59e0b)
+              .setTitle("📸 Provas da advertência")
+              .setDescription(
+                `Envie **até ${MAX_WARNING_PHOTOS} imagens** em **uma única mensagem** (anexadas).\n` +
+                  "Se não houver provas, digite `pular`.\n" +
+                  "Você tem **5 minutos**. Depois disso a advertência será aplicada."
+              ),
+          ],
+        });
+
+        const cleanup = (delayMs: number) => setTimeout(() => thread.delete().catch(() => null), delayMs);
+
+        const collected = await thread.awaitMessages({
+          filter: (m) =>
+            m.author.id === staff.id &&
+            (m.attachments.some(isImageAttachment) || m.content.trim().toLowerCase() === "pular"),
+          max: 1,
+          time: FICHA_PHOTO_TIMEOUT_MS,
+        });
+        const proofMessage = collected.first();
+        if (!proofMessage) {
+          await thread.send("⏰ Tempo esgotado. **Nenhuma advertência foi aplicada.**");
+          cleanup(10_000);
+          return;
+        }
+
+        const photos: { name: string; buffer: Buffer }[] = [];
+        const images = Array.from(proofMessage.attachments.filter(isImageAttachment).values()).slice(
+          0,
+          MAX_WARNING_PHOTOS
+        );
+        for (const [index, img] of images.entries()) {
+          if (img.size > MAX_PHOTO_BYTES) continue;
+          const res = await fetch(img.url);
+          if (!res.ok) continue;
+          const ext = (img.name?.split(".").pop() ?? "png").toLowerCase().replace(/[^a-z0-9]/g, "") || "png";
+          photos.push({ name: `prova-${index + 1}.${ext}`, buffer: Buffer.from(await res.arrayBuffer()) });
+        }
+
+        const result = await applyWarning({
+          guild,
+          target,
+          executor: staff.user,
+          category,
+          description,
+          photos,
+        });
+        advDrafts.delete(staff.id);
+
+        await thread.send(
+          `✅ Advertência aplicada em <@${target.id}>: ${levelLabel(result.plan)}, ` +
+            `-${result.plan.points} pontos (agora ${result.plan.scoreAfter}/${INITIAL_SCORE}).\n` +
+            `Mensagem no privado: ${result.dmSent ? "enviada ✅" : "⚠️ DM fechada"}`
+        );
+        cleanup(15_000);
+      } catch (error) {
+        console.error("Erro ao aplicar advertência:", error);
+        await interaction
+          .followUp({
+            content:
+              error instanceof Error && error.message === "ACTION_NOT_FEASIBLE"
+                ? "❌ Não consegui aplicar a punição automática nesse usuário. Nada foi alterado."
+                : "❌ Ocorreu um erro ao aplicar a advertência. Confira o `!historico` do usuário antes de tentar de novo.",
+            ephemeral: true,
+          })
+          .catch(() => null);
+      } finally {
+        advInProgress.delete(staff.id);
+      }
+      return;
+    }
+  } catch (error) {
+    console.error("Erro no formulário de advertência:", error);
+    if (interaction.replied || interaction.deferred) {
+      await interaction.followUp({ content: "❌ Ocorreu um erro. Tente novamente.", ephemeral: true }).catch(() => null);
+    } else {
+      await interaction.reply({ content: "❌ Ocorreu um erro. Tente novamente.", ephemeral: true }).catch(() => null);
+    }
+  }
+}
+
+async function handleHistory(message: Message, args: string[]): Promise<void> {
+  if (!isStaffMember(message.member!)) {
+    await message.reply("❗ Apenas a staff pode ver o histórico.");
+    return;
+  }
+  const idMatch = /^<@!?(\d{17,20})>$|^(\d{17,20})$/.exec(args[0] ?? "");
+  const targetId = idMatch?.[1] ?? idMatch?.[2];
+  if (!targetId) {
+    await message.reply("❗ Uso correto: `!historico @usuario`");
+    return;
+  }
+
+  const record = getRecord(targetId);
+  const history = (Array.isArray(record?.history) ? record!.history : []) as HistoryEntry[];
+  if (!record || (history.length === 0 && typeof record.score !== "number")) {
+    await message.reply("ℹ️ Esse usuário não tem registros.");
+    return;
+  }
+
+  const strikes = (record.strikes ?? {}) as Record<string, Strike>;
+  const activeStrikes = ([1, 2] as WarningCategory[])
+    .map((c) => {
+      const s = strikes[String(c)];
+      const active = s && Date.now() - Date.parse(s.lastAt) <= WARNING_EXPIRY_MS;
+      return `Cat. ${c}: **${active ? s.count : 0}**`;
+    })
+    .join(" · ");
+
+  const lines = history
+    .slice(-10)
+    .reverse()
+    .map((h) => {
+      const date = new Date(h.at).toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
+      const level = h.category === 3 ? "ban" : `${h.level}º`;
+      const desc = h.description.length > 80 ? `${h.description.slice(0, 77)}...` : h.description;
+      return `**${date}** · Cat. ${h.category} (${level}) · -${h.points} → ${h.scoreAfter} · <@${h.by}>\n> ${desc}`;
+    });
+
+  const user = await client.users.fetch(targetId).catch(() => null);
+  const embed = new EmbedBuilder()
+    .setColor(0xf59e0b)
+    .setTitle(`📚 Histórico de ${user?.tag ?? targetId}`)
+    .addFields(
+      { name: "Pontos", value: `${scoreOf(record)}/${INITIAL_SCORE}`, inline: true },
+      { name: "Avisos ativos (30 dias)", value: activeStrikes, inline: true },
+      { name: "Situação", value: record.secondChance ? "Em segunda chance" : String(record.status ?? "Normal"), inline: true }
+    )
+    .setDescription(lines.length ? lines.join("\n\n") : "Nenhuma advertência registrada.")
+    .setFooter({ text: `Mostrando as ${Math.min(10, history.length)} mais recentes de ${history.length}` });
+  await message.reply({ embeds: [embed] });
+}
+
 // Idade atual do personagem: a data do jogo avança com a data real (ano + 6)
 function ageFromBirth(birth: string): number | null {
   const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(birth);
@@ -2099,6 +2802,21 @@ async function handleCommands(message: Message): Promise<void> {
 
   if (command === "comandos") {
     await message.reply({ embeds: [buildCommandsEmbed()] });
+    return;
+  }
+
+  if (command === "adv") {
+    if (!isStaffMember(message.member)) {
+      const reply = await (message.channel as TextChannel).send("❗ Apenas a staff pode usar este comando.");
+      setTimeout(() => reply.delete().catch(() => null), 4000);
+      return;
+    }
+    await (message.channel as TextChannel).send(buildAdvPanel());
+    return;
+  }
+
+  if (command === "historico") {
+    await handleHistory(message, args);
     return;
   }
 
@@ -2615,5 +3333,6 @@ client.on(
 
 client.on(Events.InteractionCreate, handleVerificationInteraction);
 client.on(Events.InteractionCreate, handleWhitelistInteraction);
+client.on(Events.InteractionCreate, handleWarningInteraction);
 
 client.login(DISCORD_TOKEN);
