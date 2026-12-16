@@ -195,6 +195,11 @@ const COMMAND_LIST: { usage: string; description: string; staffOnly?: boolean }[
     staffOnly: true,
   },
   {
+    usage: "!ficha @usuario",
+    description: "Preenche a ficha de cidadania no lugar de um usuário que não sabe usar o Discord.",
+    staffOnly: true,
+  },
+  {
     usage: "!resetficha @usuario",
     description: "Apaga a ficha de cidadania registrada de um usuário, para ele poder preencher de novo.",
     staffOnly: true,
@@ -989,6 +994,7 @@ interface FichaDraft {
   family?: string;
   gender?: string;
   social?: string;
+  targetId?: string; // !ficha: a staff preenche em nome de outro usuário
 }
 
 interface Application {
@@ -1289,11 +1295,12 @@ async function collectPhotoAndSubmit(
   member: GuildMember,
   draft: FichaDraft
 ): Promise<void> {
-  const userId = member.id;
+  const userId = member.id; // dono da ficha
+  const operator = (interaction as { user: GuildMember["user"] }).user; // quem preenche (o próprio ou a staff)
   const guild = channel.guild;
 
   const sanitized =
-    member.user.username
+    operator.username
       .toLowerCase()
       .replace(/[^a-z0-9-]/g, "")
       .slice(0, 18) || "user";
@@ -1305,7 +1312,7 @@ async function collectPhotoAndSubmit(
     invitable: false,
     reason: `Foto da ficha de ${member.user.tag}`,
   });
-  await thread.members.add(userId);
+  await thread.members.add(operator.id);
 
   if (interaction.isRepliable()) {
     await interaction
@@ -1318,7 +1325,7 @@ async function collectPhotoAndSubmit(
   }
 
   await thread.send({
-    content: `<@${userId}>`,
+    content: `<@${operator.id}>`,
     embeds: [
       new EmbedBuilder()
         .setColor(TICKET_COLOR)
@@ -1336,7 +1343,7 @@ async function collectPhotoAndSubmit(
 
   try {
     const collected = await thread.awaitMessages({
-      filter: (m) => m.author.id === userId && m.attachments.some(isImageAttachment),
+      filter: (m) => m.author.id === operator.id && m.attachments.some(isImageAttachment),
       max: 1,
       time: FICHA_PHOTO_TIMEOUT_MS,
     });
@@ -1395,7 +1402,7 @@ async function collectPhotoAndSubmit(
       throw dbError;
     }
 
-    fichaDrafts.delete(userId);
+    fichaDrafts.delete(operator.id);
     await thread.send("✅ Ficha enviada para a análise da staff! Você será avisado no privado quando for avaliada.");
     await cleanup(8_000);
   } catch (error) {
@@ -1631,10 +1638,20 @@ async function handleVerificationInteraction(interaction: Interaction): Promise<
         return;
       }
 
+      let owner = member;
+      if (draft.targetId) {
+        const target = await interaction.guild.members.fetch(draft.targetId).catch(() => null);
+        if (!target) {
+          await interaction.reply({ content: "❗ Esse usuário saiu do servidor.", ephemeral: true });
+          return;
+        }
+        owner = target;
+      }
+
       fichaInProgress.add(userId);
       await interaction.deferUpdate();
       try {
-        await collectPhotoAndSubmit(interaction, interaction.channel as TextChannel, member, draft);
+        await collectPhotoAndSubmit(interaction, interaction.channel as TextChannel, owner, draft);
       } finally {
         fichaInProgress.delete(userId);
       }
@@ -3284,6 +3301,40 @@ async function handleCommands(message: Message): Promise<void> {
     fichaDrafts.delete(targetId);
     await saveRecord(record);
     await message.reply(`✅ Ficha de <@${targetId}> apagada. Ele já pode preencher de novo.`);
+    return;
+  }
+
+  if (command === "ficha") {
+    if (!isStaffMember(message.member)) {
+      const reply = await (message.channel as TextChannel).send("❗ Apenas a staff pode usar este comando.");
+      setTimeout(() => reply.delete().catch(() => null), 4000);
+      return;
+    }
+    const idMatch = /^<@!?(\d{17,20})>$|^(\d{17,20})$/.exec(args[0] ?? "");
+    const targetId = idMatch?.[1] ?? idMatch?.[2];
+    const target = targetId ? await message.guild.members.fetch(targetId).catch(() => null) : null;
+    if (!target) {
+      await message.reply("❗ Uso correto: `!ficha @usuario` (o usuário precisa estar no servidor).");
+      return;
+    }
+    if (!dbChannel) {
+      await message.reply("❌ O sistema de fichas está indisponível no momento.");
+      return;
+    }
+    if (target.roles.cache.has(CITIZEN_ROLE_ID)) {
+      await message.reply("ℹ️ Esse usuário já é cidadão.");
+      return;
+    }
+    if ((getRecord(target.id)?.application as Application | undefined)?.status === "pending") {
+      await message.reply("⏳ Esse usuário já tem uma ficha em análise.");
+      return;
+    }
+    fichaDrafts.set(message.author.id, { createdAt: Date.now(), targetId: target.id });
+    await message.reply({
+      ...buildOriginStep(),
+      content: `📝 Preenchendo a ficha de <@${target.id}> (só você consegue avançar).\n${buildOriginStep().content}`,
+      allowedMentions: { parse: [] },
+    });
     return;
   }
 

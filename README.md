@@ -26,6 +26,7 @@ O prefixo é `!`. O próprio bot lista os comandos com `!comandos`.
 | `!timeout @usuario 30m "motivo"` | Silencia por `30m`, `2h` ou `1d` (máx. 28 dias). |
 | `!untimeout @usuario` | Remove o timeout. |
 | `!sc @usuario` (ou `!sc <id>`) | Segunda chance: devolve ao servidor quem foi expulso por zerar os pontos, com 1 ponto. |
+| `!ficha @usuario` | Preenche a ficha de cidadania no lugar do usuário (vai para a whitelist normalmente). |
 | `!resetficha @usuario` | Apaga a ficha de cidadania de um usuário para ele preencher de novo. |
 | `!clear <1-100> [@usuario] [#canal]` (ou `!limpar`) | Apaga mensagens em massa, com log e transcript. |
 | `!dbstatus` | Mostra se o banco de dados está conectado e quantos registros tem. |
